@@ -34,6 +34,7 @@ public partial class MainForm : Form
     private readonly SurfacePanel _dropZone = new();
     private readonly IconButton _addFile = new();
     private readonly IconButton _addFolder = new();
+    private readonly IconButton _addPreset = new();
     private readonly SurfacePanel _previewCard = new();
     private readonly FlowLayoutPanel _previews = NewList(false);
     private readonly SurfacePanel _searchBox = new();
@@ -90,6 +91,7 @@ public partial class MainForm : Form
         KeyDown += (_, e) =>
         {
             if (e.Control && e.KeyCode == Keys.O && !_busy) { PromptFiles(); e.Handled = true; }
+            else if (e.Control && e.KeyCode == Keys.L && !_busy) { ShowPresetDialog(); e.Handled = true; }
         };
     }
 
@@ -179,6 +181,7 @@ public partial class MainForm : Form
         };
         AddButton(_addCard, "AddFiles", "file-filled", "Add files", PromptFiles, _addFile).Selector = true;
         AddButton(_addCard, "AddFolder", "folder-filled", "Add folder", PromptFolder, _addFolder).Selector = true;
+        AddButton(_addCard, "AddPreset", "device-floppy", "JSON preset", ShowPresetDialog, _addPreset).Selector = true;
         view.Controls.Add(_previewCard);
         _previewCard.Controls.Add(_previews);
         _previews.AutoScroll = false;
@@ -324,9 +327,11 @@ public partial class MainForm : Form
         _clear.SetBounds(cw - clearWidth, ch - S(68), clearWidth, S(64));
         _addCard.SetBounds(0, 0, cw, ch - S(116));
         _dropZone.SetBounds(S(19), S(19), cw - S(38), _addCard.Height - S(142));
-        int selectorWidth = (cw - S(58)) / 2;
+        int selectorGap = S(14);
+        int selectorWidth = (cw - S(38) - selectorGap * 2) / 3;
         _addFile.SetBounds(S(19), _addCard.Height - S(96), selectorWidth, S(78));
-        _addFolder.SetBounds(S(39) + selectorWidth, _addCard.Height - S(96), selectorWidth, S(78));
+        _addFolder.SetBounds(S(19) + selectorWidth + selectorGap, _addCard.Height - S(96), selectorWidth, S(78));
+        _addPreset.SetBounds(S(19) + (selectorWidth + selectorGap) * 2, _addCard.Height - S(96), cw - S(38) - (selectorWidth + selectorGap) * 2, S(78));
         _previewCard.SetBounds(0, ch - S(98), cw, S(98));
         _previews.SetBounds(S(18), S(18), cw - S(36), S(65));
         int previewCount = _previews.Controls.Count;
@@ -732,6 +737,341 @@ public partial class MainForm : Form
         UseDescriptionForTitle = true,
         ShowHiddenFiles = true
     };
+
+    internal static OpenFileDialog CreatePresetOpenDialog() => new()
+    {
+        Title = "JSON 프리셋 파일 불러오기",
+        Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*",
+        ShowHiddenFiles = true
+    };
+
+    internal static SaveFileDialog CreatePresetSaveDialog(string defaultName = "ForceDeleter_Preset.json") => new()
+    {
+        Title = "JSON 프리셋 파일 저장",
+        Filter = "JSON files (*.json)|*.json",
+        FileName = defaultName
+    };
+
+    internal PresetLoadResult LoadTargetsFromJsonFile(string jsonFilePath)
+    {
+        PresetLoadResult loaded = TargetPresetManager.LoadAndResolveFile(jsonFilePath);
+        if (loaded.ResolvedPaths.Count > 0)
+            AddTargetItems(loaded.ResolvedPaths);
+        return loaded;
+    }
+
+    internal void ExportCurrentQueueToJson(string jsonFilePath, string? presetName = null)
+    {
+        TargetPresetManager.ExportPresetFile(
+            jsonFilePath,
+            presetName ?? Path.GetFileNameWithoutExtension(jsonFilePath),
+            _items.Select(i => i.FullPath));
+    }
+
+    private void ShowPresetDialog()
+    {
+        if (_busy) return;
+        List<TargetPreset> presets = TargetPresetManager.LoadSavedPresets(_state.DataDirectory);
+
+        using var dialog = new Form
+        {
+            Text = "JSON Presets",
+            StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size(S(680), S(470)),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            BackColor = UITheme.BgApp,
+            ShowInTaskbar = false
+        };
+
+        var leftCard = new SurfacePanel { Bounds = new Rectangle(S(16), S(16), S(228), S(382)) };
+        var rightCard = new SurfacePanel { Bounds = new Rectangle(S(258), S(16), S(406), S(382)) };
+        dialog.Controls.Add(leftCard);
+        dialog.Controls.Add(rightCard);
+
+        var listLabel = new Label
+        {
+            Text = "Saved presets",
+            Bounds = new Rectangle(S(14), S(12), S(200), S(22)),
+            ForeColor = UITheme.TextSecondary,
+            BackColor = Color.Transparent,
+            Font = UITheme.Font(S(13), true)
+        };
+        leftCard.Controls.Add(listLabel);
+
+        var presetList = new ListBox
+        {
+            Name = "PresetList",
+            Bounds = new Rectangle(S(12), S(38), S(204), S(254)),
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = UITheme.BgItemCard,
+            ForeColor = UITheme.TextPrimary,
+            Font = UITheme.Font(S(13)),
+            IntegralHeight = false
+        };
+        leftCard.Controls.Add(presetList);
+
+        var nameLabel = new Label
+        {
+            Text = "Preset name",
+            Bounds = new Rectangle(S(16), S(12), S(200), S(22)),
+            ForeColor = UITheme.TextSecondary,
+            BackColor = Color.Transparent,
+            Font = UITheme.Font(S(13), true)
+        };
+        var nameBox = new TextBox
+        {
+            Name = "PresetName",
+            Bounds = new Rectangle(S(16), S(36), S(374), S(28)),
+            BackColor = UITheme.BgItemCard,
+            ForeColor = UITheme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = UITheme.Font(S(13)),
+            PlaceholderText = "예: Build & Cache Cleanup"
+        };
+        var pathsLabel = new Label
+        {
+            Text = "Target paths (one per line; supports %ENV% and *.ext)",
+            Bounds = new Rectangle(S(16), S(74), S(374), S(22)),
+            ForeColor = UITheme.TextSecondary,
+            BackColor = Color.Transparent,
+            Font = UITheme.Font(S(12), true)
+        };
+        var pathsBox = new TextBox
+        {
+            Name = "PresetPaths",
+            Bounds = new Rectangle(S(16), S(98), S(374), S(226)),
+            Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            AcceptsReturn = true,
+            WordWrap = false,
+            BackColor = UITheme.BgItemCard,
+            ForeColor = UITheme.TextPrimary,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = UITheme.Font(S(12.5f)),
+            PlaceholderText = "C:\\Temp\\cache\r\n%LOCALAPPDATA%\\MyApp\\logs\\*.log"
+        };
+        rightCard.Controls.AddRange([nameLabel, nameBox, pathsLabel, pathsBox]);
+
+        void RefreshList(int selectIndex = -1)
+        {
+            presetList.Items.Clear();
+            foreach (TargetPreset p in presets)
+                presetList.Items.Add($"{p.Name} ({p.Paths.Count})");
+            if (selectIndex >= 0 && selectIndex < presetList.Items.Count)
+                presetList.SelectedIndex = selectIndex;
+            else if (presetList.Items.Count > 0 && presetList.SelectedIndex < 0)
+                presetList.SelectedIndex = 0;
+        }
+
+        void SyncEditorFromSelection()
+        {
+            int idx = presetList.SelectedIndex;
+            if (idx >= 0 && idx < presets.Count)
+            {
+                nameBox.Text = presets[idx].Name;
+                pathsBox.Text = string.Join(Environment.NewLine, presets[idx].Paths);
+            }
+        }
+
+        void ApplyResolvedAndClose(PresetLoadResult loaded, string sourceLabel)
+        {
+            int before = _items.Count;
+            if (loaded.ResolvedPaths.Count > 0)
+                AddTargetItems(loaded.ResolvedPaths);
+            int addedNow = _items.Count - before;
+
+            if (loaded.ResolvedPaths.Count == 0)
+            {
+                MessageBox.Show(dialog,
+                    $"'{sourceLabel}'에서 현재 존재하는 파일/폴더를 찾지 못했습니다.\n(미발견 경로 {loaded.MissingEntries.Count}개)",
+                    "JSON Presets", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (loaded.MissingEntries.Count > 0)
+            {
+                MessageBox.Show(dialog,
+                    $"'{sourceLabel}'에서 {loaded.ResolvedPaths.Count}개 대상 확인 (신규 추가 {addedNow}개).\n존재하지 않는 경로 {loaded.MissingEntries.Count}개는 건너뛰었습니다.",
+                    "JSON Presets", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+
+            dialog.DialogResult = DialogResult.OK;
+            dialog.Close();
+            SwitchTab(AppTab.Delete);
+        }
+
+        presetList.SelectedIndexChanged += (_, _) => SyncEditorFromSelection();
+        presetList.DoubleClick += (_, _) =>
+        {
+            int idx = presetList.SelectedIndex;
+            if (idx < 0 || idx >= presets.Count) return;
+            ApplyResolvedAndClose(TargetPresetManager.ResolvePresetPaths([presets[idx]]), presets[idx].Name);
+        };
+
+        var newBtn = AddButton(leftCard, "NewPreset", "plus", "New", () =>
+        {
+            presetList.ClearSelected();
+            nameBox.Text = string.Empty;
+            pathsBox.Text = _items.Count > 0 ? string.Join(Environment.NewLine, _items.Select(i => i.FullPath)) : string.Empty;
+            nameBox.Focus();
+        });
+        newBtn.TextSize = 13;
+        newBtn.Bounds = new Rectangle(S(12), S(300), S(98), S(34));
+
+        var delBtn = AddButton(leftCard, "DeletePreset", "trash", "Remove", () =>
+        {
+            int idx = presetList.SelectedIndex;
+            if (idx < 0 || idx >= presets.Count) return;
+            presets.RemoveAt(idx);
+            TargetPresetManager.SavePresets(_state.DataDirectory, presets);
+            nameBox.Text = string.Empty;
+            pathsBox.Text = string.Empty;
+            RefreshList(Math.Min(idx, presets.Count - 1));
+            SyncEditorFromSelection();
+        });
+        delBtn.TextSize = 13;
+        delBtn.Bounds = new Rectangle(S(118), S(300), S(98), S(34));
+
+        var exportBtn = AddButton(leftCard, "ExportPresetJson", "download", "Export .json", () =>
+        {
+            List<string> pathsToSave = pathsBox.Text
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            if (pathsToSave.Count == 0 && _items.Count > 0)
+                pathsToSave = _items.Select(i => i.FullPath).ToList();
+            if (pathsToSave.Count == 0)
+            {
+                MessageBox.Show(dialog, "저장할 경로가 없습니다. 경로를 입력하거나 대기열에 파일을 추가하세요.", "Export JSON", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string presetName = string.IsNullOrWhiteSpace(nameBox.Text) ? "ForceDeleter_Preset" : nameBox.Text.Trim();
+            string safeFileName = string.Concat(presetName.Split(Path.GetInvalidFileNameChars())) + ".json";
+            using var saveDlg = CreatePresetSaveDialog(string.IsNullOrWhiteSpace(safeFileName) ? "ForceDeleter_Preset.json" : safeFileName);
+            if (saveDlg.ShowDialog(dialog) != DialogResult.OK) return;
+            try
+            {
+                TargetPresetManager.ExportPresetFile(saveDlg.FileName, presetName, pathsToSave);
+                MessageBox.Show(dialog, $"JSON 프리셋을 저장했습니다:\n{saveDlg.FileName}", "Export JSON", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(dialog, $"JSON 저장 실패: {ex.Message}", "Export JSON", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        });
+        exportBtn.TextSize = 13;
+        exportBtn.Bounds = new Rectangle(S(12), S(340), S(204), S(32));
+
+        var fromQueueBtn = AddButton(rightCard, "FillFromQueue", "upload", "From Queue", () =>
+        {
+            if (_items.Count == 0)
+            {
+                MessageBox.Show(dialog, "현재 삭제 대기열이 비어 있습니다.", "JSON Presets", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            pathsBox.Text = string.Join(Environment.NewLine, _items.Select(i => i.FullPath));
+            if (string.IsNullOrWhiteSpace(nameBox.Text))
+                nameBox.Text = $"Queue {DateTime.Now:yyyy-MM-dd HHmm}";
+        });
+        fromQueueBtn.TextSize = 13;
+        fromQueueBtn.Bounds = new Rectangle(S(16), S(334), S(178), S(36));
+
+        var saveBtn = AddButton(rightCard, "SavePreset", "device-floppy", "Save Preset", () =>
+        {
+            string name = nameBox.Text.Trim();
+            List<string> paths = pathsBox.Text
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            if (string.IsNullOrWhiteSpace(name) || paths.Count == 0)
+            {
+                MessageBox.Show(dialog, "프리셋 이름과 1개 이상의 경로를 입력하세요.", "JSON Presets", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            int existingIdx = presets.FindIndex(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (existingIdx >= 0)
+            {
+                presets[existingIdx] = new TargetPreset { Name = name, Paths = paths };
+            }
+            else
+            {
+                presets.Add(new TargetPreset { Name = name, Paths = paths });
+                existingIdx = presets.Count - 1;
+            }
+
+            TargetPresetManager.SavePresets(_state.DataDirectory, presets);
+            RefreshList(existingIdx);
+        });
+        saveBtn.TextSize = 13;
+        saveBtn.Bounds = new Rectangle(S(204), S(334), S(186), S(36));
+
+        var loadFileBtn = AddButton(dialog, "LoadJsonFile", "folder-up", "Load .json File...", () =>
+        {
+            using var openDlg = CreatePresetOpenDialog();
+            if (openDlg.ShowDialog(dialog) != DialogResult.OK) return;
+            try
+            {
+                IReadOnlyList<TargetPreset> filePresets = TargetPresetManager.LoadPresetsFromFile(openDlg.FileName);
+                if (filePresets.Count == 0)
+                {
+                    MessageBox.Show(dialog, "선택한 JSON 파일에서 유효한 경로 목록을 찾지 못했습니다.", "Load JSON", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                // 가져온 프리셋을 목록에도 등록(중복 이름은 갱신)하여 다음에도 1클릭 재사용 가능
+                foreach (TargetPreset imported in filePresets)
+                {
+                    int idx = presets.FindIndex(p => p.Name.Equals(imported.Name, StringComparison.OrdinalIgnoreCase));
+                    if (idx >= 0) presets[idx] = imported;
+                    else presets.Add(imported);
+                }
+                TargetPresetManager.SavePresets(_state.DataDirectory, presets);
+                RefreshList(presets.Count - 1);
+                SyncEditorFromSelection();
+
+                string? baseDir = Path.GetDirectoryName(Path.GetFullPath(openDlg.FileName));
+                PresetLoadResult resolved = TargetPresetManager.ResolvePresetPaths(filePresets, baseDir);
+                ApplyResolvedAndClose(resolved, Path.GetFileName(openDlg.FileName));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(dialog, $"JSON 파싱 오류:\n{ex.Message}", "Load JSON", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        });
+        loadFileBtn.TextSize = 14;
+        loadFileBtn.Bounds = new Rectangle(S(16), S(412), S(228), S(42));
+
+        var loadSelectedBtn = AddButton(dialog, "LoadSelectedPreset", "check", "Select & Load", () =>
+        {
+            List<string> paths = pathsBox.Text
+                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToList();
+            if (paths.Count == 0 && presetList.SelectedIndex >= 0 && presetList.SelectedIndex < presets.Count)
+                paths = presets[presetList.SelectedIndex].Paths;
+
+            if (paths.Count == 0)
+            {
+                MessageBox.Show(dialog, "불러올 프리셋을 선택하거나 경로를 입력하세요.", "JSON Presets", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string label = string.IsNullOrWhiteSpace(nameBox.Text) ? "Preset" : nameBox.Text.Trim();
+            ApplyResolvedAndClose(TargetPresetManager.ResolvePresetPaths([new TargetPreset { Name = label, Paths = paths }]), label);
+        });
+        loadSelectedBtn.Primary = true;
+        loadSelectedBtn.TextSize = 14;
+        loadSelectedBtn.Bounds = new Rectangle(S(464), S(412), S(200), S(42));
+
+        RefreshList();
+        SyncEditorFromSelection();
+        if (presets.Count == 0 && _items.Count > 0)
+        {
+            pathsBox.Text = string.Join(Environment.NewLine, _items.Select(i => i.FullPath));
+        }
+
+        dialog.ShowDialog(this);
+    }
 
     private void PromptFiles()
     {

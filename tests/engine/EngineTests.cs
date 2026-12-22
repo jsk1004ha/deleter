@@ -45,6 +45,7 @@ internal static class EngineTests
             CheckAlternateDataStreamSecureWipe(root);
             CheckStorageParallelismAndHandleCache(root);
             CheckPosixRenameAsideAndRebootHelper(root);
+            CheckJsonPresetParsingAndResolution(root);
             if (!nonElevated)
             {
                 CheckOverwriteRetryAfterPermissionRecovery(root);
@@ -582,6 +583,62 @@ internal static class EngineTests
 
         Require(ForceDeleteEngine.ToPendingRenameNtPath(@"C:\Temp\sample.tmp") == @"\??\C:\Temp\sample.tmp",
             "ToPendingRenameNtPath produced unexpected format.");
+    }
+
+    private static void CheckJsonPresetParsingAndResolution(string root)
+    {
+        string presetDir = Path.Combine(root, "preset-fixture");
+        string subDir = Path.Combine(presetDir, "cache");
+        Directory.CreateDirectory(subDir);
+        string fileA = Path.Combine(presetDir, "alpha.txt");
+        string fileLog1 = Path.Combine(subDir, "one.log");
+        string fileLog2 = Path.Combine(subDir, "two.log");
+        File.WriteAllText(fileA, "a");
+        File.WriteAllText(fileLog1, "l1");
+        File.WriteAllText(fileLog2, "l2");
+
+        // 1) Plain string array with comments, trailing comma, relative path, wildcard, and missing entry
+        string arrayJsonPath = Path.Combine(presetDir, "array-preset.json");
+        File.WriteAllText(arrayJsonPath, """
+            [
+              // Relative file and wildcard entries
+              "alpha.txt",
+              "cache\\*.log",
+              "does-not-exist.tmp",
+            ]
+            """);
+        PresetLoadResult arrayRes = TargetPresetManager.LoadAndResolveFile(arrayJsonPath);
+        Require(arrayRes.Presets.Count == 1 && arrayRes.ResolvedPaths.Count == 3 && arrayRes.MissingEntries.Count == 1,
+            $"Unexpected array preset resolution: resolved={arrayRes.ResolvedPaths.Count}, missing={arrayRes.MissingEntries.Count}");
+
+        // 2) Multi-preset collection with "targets" alias and env var expansion
+        string multiJson = $$"""
+            {
+              "presets": [
+                { "name": "Group A", "paths": [ {{JsonSerializer.Serialize(fileA)}} ] },
+                { "name": "Group B", "targets": [ {{JsonSerializer.Serialize(subDir)}} ] }
+              ]
+            }
+            """;
+        var multiPresets = TargetPresetManager.ParseJson(multiJson);
+        Require(multiPresets.Count == 2 && multiPresets[0].Name == "Group A" && multiPresets[1].Name == "Group B",
+            "Multi-preset JSON parsing failed.");
+        PresetLoadResult multiRes = TargetPresetManager.ResolvePresetPaths(multiPresets);
+        Require(multiRes.ResolvedPaths.Count == 2 && multiRes.MissingEntries.Count == 0,
+            "Multi-preset resolution failed.");
+
+        // 3) Export + reload + saved presets persistence
+        string exportedPath = Path.Combine(presetDir, "exported.json");
+        TargetPresetManager.ExportPresetFile(exportedPath, "My Export", [fileA, subDir]);
+        PresetLoadResult reloaded = TargetPresetManager.LoadAndResolveFile(exportedPath);
+        Require(reloaded.Presets.Count == 1 && reloaded.Presets[0].Name == "My Export" && reloaded.ResolvedPaths.Count == 2,
+            "Exported JSON preset did not round-trip.");
+
+        string stateDir = Path.Combine(presetDir, "state");
+        TargetPresetManager.SavePresets(stateDir, reloaded.Presets);
+        var saved = TargetPresetManager.LoadSavedPresets(stateDir);
+        Require(saved.Count == 1 && saved[0].Name == "My Export" && saved[0].Paths.Count == 2,
+            "Saved presets.json did not persist.");
     }
 
     private static void RequireMissing(string path)

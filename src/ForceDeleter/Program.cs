@@ -49,9 +49,9 @@ static class Program
                 return;
             }
 
-            if (firstArg is "--delete" or "-d" or "/delete")
+            if (firstArg is "--delete" or "-d" or "/delete" or "--delete-preset")
             {
-                var targetPaths = args.Skip(1).Where(p => !string.IsNullOrWhiteSpace(p)).ToArray();
+                var targetPaths = CollectCliTargetPaths(args, startIndex: firstArg == "--delete-preset" ? 0 : 1, treatFirstAsPreset: firstArg == "--delete-preset");
                 if (targetPaths.Length > 0)
                 {
                     Console.WriteLine($"[ForceDeleter CLI] Multi-file batch deletion started for {targetPaths.Length} targets...");
@@ -61,7 +61,8 @@ static class Program
                         MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount * 2, 4, 16)
                     }, path =>
                     {
-                        if (File.Exists(path) || Directory.Exists(path))
+                        if (File.Exists(path) || Directory.Exists(path) ||
+                            NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(path)) != NativeMethods.INVALID_FILE_ATTRIBUTES)
                         {
                             var res = ForceDeleteEngine.ForceDelete(path, true, false, true, Console.WriteLine);
                             if (res.Status == DeleteResultStatus.Failed)
@@ -76,9 +77,7 @@ static class Program
             }
         }
 
-        var validPaths = args
-            .Where(p => !p.StartsWith("--", StringComparison.Ordinal) && !p.StartsWith("/", StringComparison.Ordinal) && (File.Exists(p) || Directory.Exists(p)))
-            .ToArray();
+        var validPaths = CollectCliTargetPaths(args, startIndex: 0, treatFirstAsPreset: false);
 
         // 2. 탐색기 우클릭 다중 선택 시 여러 프로세스가 동시에 실행되더라도
         // 첫 번째 인스턴스로 모든 경로를 Named Pipe로 전달하고 후속 인스턴스는 즉시 종료합니다.
@@ -101,6 +100,59 @@ static class Program
 
         Application.Run(mainForm);
         cts.Cancel();
+    }
+
+    private static string[] CollectCliTargetPaths(string[] args, int startIndex, bool treatFirstAsPreset)
+    {
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddIfExists(string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            bool exists = File.Exists(candidate) || Directory.Exists(candidate) ||
+                NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(candidate)) != NativeMethods.INVALID_FILE_ATTRIBUTES;
+            if (exists && seen.Add(candidate))
+                results.Add(candidate);
+        }
+
+        for (int i = startIndex; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.IsNullOrWhiteSpace(arg)) continue;
+
+            if ((treatFirstAsPreset && i == startIndex) ||
+                arg.Equals("--preset", StringComparison.OrdinalIgnoreCase) ||
+                arg.Equals("--from-json", StringComparison.OrdinalIgnoreCase) ||
+                arg.Equals("-p", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Length)
+                {
+                    string presetFile = args[++i];
+                    if (File.Exists(presetFile))
+                    {
+                        try
+                        {
+                            PresetLoadResult loaded = TargetPresetManager.LoadAndResolveFile(presetFile);
+                            foreach (string resolved in loaded.ResolvedPaths)
+                                AddIfExists(resolved);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.Error.WriteLine($"[ForceDeleter CLI] Failed to load JSON preset '{presetFile}': {ex.Message}");
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (arg.StartsWith("--", StringComparison.Ordinal) || arg.StartsWith("/", StringComparison.Ordinal))
+                continue;
+
+            AddIfExists(arg);
+        }
+
+        return results.ToArray();
     }
 
     private static bool TryForwardPathsToRunningInstance(string[] paths)

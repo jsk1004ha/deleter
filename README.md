@@ -157,11 +157,16 @@ deleter/
 
 ---
 
+- **JSON 프리셋으로 미리 설정한 대상 한 번에 선택 (`JSON preset` / `Ctrl+L`)**:
+  - 자주 지우는 파일·폴더 경로를 JSON 파일이나 앱 내 프리셋(`%LOCALAPPDATA%/ForceDeleter/presets.json`)으로 저장해 두고 한 번에 대기열로 불러올 수 있습니다.
+  - 단순 경로 배열(`["C:\\Temp\\a.txt", "%LOCALAPPDATA%\\Cache"]`), 단일 프리셋 객체(`{ "name": "...", "paths": [...] }`), 다중 프리셋 컬렉션(`{ "presets": [...] }`)을 모두 지원하며 환경 변수(`%TEMP%` 등), JSON 기준 상대 경로, 와일드카드(`*.log`)도 자동 확장합니다.
+  - 현재 대기열의 항목을 그대로 `.json` 프리셋 파일로 내보내거나(`Export .json`) 재사용할 수 있습니다.
+
 ## 🖥️ 사용 방법
 
 ### 1. GUI 방식
 1. `ForceDeleter.exe`를 관리자 권한으로 실행합니다.
-2. 삭제할 여러 파일이나 폴더를 찾아보기로 다중 선택하거나, **창 위로 마우스 드래그 앤 드롭**합니다.
+2. 삭제할 여러 파일이나 폴더를 찾아보기로 다중 선택하거나, **창 위로 마우스 드래그 앤 드롭**하거나, `Add` 탭의 **`JSON preset`**(`Ctrl+L`)으로 미리 작성한 JSON 프리셋을 한 번에 불러옵니다.
 3. `🔥 Delete All (N개)` 버튼을 누르면 모든 파일이 즉시 완전 병렬 삭제됩니다.
 4. `탐색기 우클릭 메뉴 등록`을 클릭하면 Windows 파일 탐색기 우클릭 메뉴에 **"무조건 강제 삭제"** 항목이 추가되어 더 편리하게 쓸 수 있습니다.
 
@@ -170,8 +175,12 @@ deleter/
 # 단일 또는 다중 파일/폴더 즉시 지정 실행 (GUI 대기열 등록)
 ForceDeleter.exe "C:\Path\file1.txt" "C:\Path\file2.sys" "C:\Folder"
 
-# CLI 백그라운드 무인 병렬 강제 삭제 (다중 파일 지원)
+# JSON 프리셋으로 GUI 대기열 한 번에 등록
+ForceDeleter.exe --preset "C:\Path\cleanup.json"
+
+# CLI 백그라운드 무인 병렬 강제 삭제 (다중 파일 / JSON 프리셋 지원)
 ForceDeleter.exe --delete "C:\Path\file1.txt" "C:\Path\file2.sys" "C:\Folder"
+ForceDeleter.exe --delete --preset "C:\Path\cleanup.json"
 
 # 탐색기 우클릭 메뉴 등록 (다중 선택 지원)
 ForceDeleter.exe --install

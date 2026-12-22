@@ -176,11 +176,22 @@ public class IconButton : Button
         int iconSize = S(Selector ? 32 : Parent?.Name == "Caption" ? 15 : Quiet && !Circular ? 24 : 21);
         if (Selector)
         {
-            SvgIcons.Draw(g, new Rectangle(S(34), (Height - iconSize) / 2, iconSize, iconSize), IconName,
-                IconName == "folder-filled" ? UITheme.AccentBlue : UITheme.TextPrimary);
-            SvgIcons.Draw(g, new Rectangle(Width - S(40), (Height - S(20)) / 2, S(20), S(20)), "chevron-right", UITheme.TextMuted);
-            SvgIcons.Draw(g, new Rectangle(S(59), Height / 2 + S(7), S(21), S(21)), "circle-plus-filled", UITheme.AccentBlue);
-            UITheme.Text(g, Text, new Rectangle(S(90), 0, Math.Max(0, Width - S(140)), Height), S(16), UITheme.TextSecondary);
+            bool compact = Width < S(245);
+            int selIcon = S(compact ? 26 : 32);
+            int iconX = S(compact ? 18 : 30);
+            int plusX = S(compact ? 38 : 55);
+            int plusSize = S(compact ? 18 : 21);
+            int textX = S(compact ? 62 : 86);
+            int chevronRight = S(compact ? 28 : 40);
+            Color iconColor = IconName == "folder-filled"
+                ? UITheme.AccentBlue
+                : IconName == "device-floppy"
+                    ? UITheme.DotGreen
+                    : UITheme.TextPrimary;
+            SvgIcons.Draw(g, new Rectangle(iconX, (Height - selIcon) / 2, selIcon, selIcon), IconName, iconColor);
+            SvgIcons.Draw(g, new Rectangle(Width - chevronRight, (Height - S(18)) / 2, S(18), S(18)), "chevron-right", UITheme.TextMuted);
+            SvgIcons.Draw(g, new Rectangle(plusX, Height / 2 + S(6), plusSize, plusSize), "circle-plus-filled", UITheme.AccentBlue);
+            UITheme.Text(g, Text, new Rectangle(textX, 0, Math.Max(0, Width - textX - chevronRight - S(6)), Height), S(compact ? 14.5f : 16), UITheme.TextSecondary);
         }
         else if (Text.Length == 0 && IconName.Length > 0)
             SvgIcons.Draw(g, new Rectangle((Width - iconSize) / 2, (Height - iconSize) / 2, iconSize, iconSize), IconName, foreground);

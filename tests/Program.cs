@@ -194,6 +194,7 @@ internal static class UiTests
         Check(Get<List<TargetItem>>(form, "_items").Count == 0, "Clear removes targets without deleting files");
         Check(File.Exists(paths[0]), "Clear preserves the original fixture file");
         TestHiddenSelection(form, fixture);
+        TestJsonPresets(form, fixture);
         form.ClientSize = new Size((int)(930 * dpi), (int)(630 * dpi));
         var overflow = Enumerable.Range(0, 20).Select(i => Path.Combine(fixture, $"overflow-{i}.txt")).ToArray();
         foreach (string path in overflow) File.WriteAllText(path, "scroll fixture");
@@ -305,6 +306,66 @@ internal static class UiTests
         var items = Get<List<TargetItem>>(form, "_items");
         Check(items.Count == 2 && items.Any(i => i.FullPath == hiddenFile) && items.Any(i => i.FullPath == hiddenDir),
             "Hidden file and hidden folder can be queued as targets");
+        Click(form, "Clear");
+    }
+
+    private static void TestJsonPresets(MainForm form, string fixture)
+    {
+        string presetDir = Path.Combine(fixture, "json-presets");
+        string folder = Path.Combine(presetDir, "temp-cache");
+        Directory.CreateDirectory(folder);
+        string f1 = Path.Combine(presetDir, "batch1.txt");
+        string f2 = Path.Combine(folder, "a.tmp");
+        string f3 = Path.Combine(folder, "b.tmp");
+        File.WriteAllText(f1, "p1");
+        File.WriteAllText(f2, "p2");
+        File.WriteAllText(f3, "p3");
+
+        string jsonPath = Path.Combine(presetDir, "cleanup.json");
+        File.WriteAllText(jsonPath, $$"""
+            {
+              "name": "UI Cleanup Preset",
+              "paths": [
+                "batch1.txt",
+                "temp-cache\\*.tmp",
+                "missing-item.txt"
+              ]
+            }
+            """);
+
+        PresetLoadResult loaded = form.LoadTargetsFromJsonFile(jsonPath);
+        Pump();
+        var items = Get<List<TargetItem>>(form, "_items");
+        Check(loaded.ResolvedPaths.Count == 3 && loaded.MissingEntries.Count == 1 && items.Count == 3,
+            "JSON preset loads multiple targets at once and reports missing entries");
+
+        string exported = Path.Combine(presetDir, "exported-queue.json");
+        form.ExportCurrentQueueToJson(exported, "Exported UI Queue");
+        PresetLoadResult reimported = TargetPresetManager.LoadAndResolveFile(exported);
+        Check(reimported.Presets.Count == 1 && reimported.Presets[0].Name == "Exported UI Queue" && reimported.ResolvedPaths.Count == 3,
+            "Current queue exports cleanly to a reusable JSON preset");
+
+        Click(form, "NavAdd");
+        using (var closeDialog = new System.Windows.Forms.Timer { Interval = 100 })
+        {
+            bool inspected = false;
+            closeDialog.Tick += (_, _) =>
+            {
+                Form? dialog = Application.OpenForms.Cast<Form>().FirstOrDefault(f => f != form && f.Text == "JSON Presets");
+                if (dialog == null) return;
+                closeDialog.Stop();
+                inspected = dialog.Controls.Find("PresetList", true).Length == 1
+                         && dialog.Controls.Find("LoadJsonFile", true).Length == 1
+                         && dialog.Controls.Find("LoadSelectedPreset", true).Length == 1;
+                Snapshot(dialog, "09-json-presets.png");
+                dialog.Close();
+            };
+            closeDialog.Start();
+            Click(form, "AddPreset");
+            Check(inspected, "JSON Presets dialog opens cleanly from the Add tab");
+        }
+
+        Click(form, "NavDelete");
         Click(form, "Clear");
     }
 

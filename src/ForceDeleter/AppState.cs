@@ -29,6 +29,7 @@ internal sealed class AppState
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private readonly string _directory;
+    public string DataDirectory => _directory;
     public AppSettings Settings { get; private set; } = new();
     public List<HistoryRecord> History { get; private set; } = [];
 
