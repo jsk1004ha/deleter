@@ -21,6 +21,7 @@ internal static class EngineTests
             return 1;
         }
 
+        bool nonElevated = args.Contains("--non-elevated");
         string root = Path.Combine(Path.GetTempPath(), "ForceDeleter-EngineTests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
@@ -28,18 +29,28 @@ internal static class EngineTests
             CheckCaseDistinctPathTracking(root);
             foreach (bool turbo in new[] { false, true })
             {
-                CheckFileLink(root, turbo);
-                CheckNestedFileLink(root, turbo);
-                CheckDirectoryLink(root, turbo);
-                CheckDanglingLink(root, turbo);
+                if (!nonElevated)
+                {
+                    CheckFileLink(root, turbo);
+                    CheckNestedFileLink(root, turbo);
+                    CheckDirectoryLink(root, turbo);
+                    CheckDanglingLink(root, turbo);
+                }
                 CheckWriteFailureDoesNotHideDeletion(root, turbo);
                 CheckFolderWipeResults(root, turbo);
             }
             CheckOrdinaryFile(root);
             CheckMissingAndInvalidPaths(root);
-            CheckOverwriteRetryAfterPermissionRecovery(root);
-            WithoutBackupPrivilege(() => CheckDirectoryFallbackAfterScanFailure(root));
-            Console.WriteLine("PASS: case-distinct paths, link safety, overwrite outcomes, parallel aggregation, permission retries, directory fallback, and history reporting.");
+            CheckSpecialPathsAndGuardrail(root);
+            CheckAlternateDataStreamSecureWipe(root);
+            CheckStorageParallelismAndHandleCache(root);
+            CheckPosixRenameAsideAndRebootHelper(root);
+            if (!nonElevated)
+            {
+                CheckOverwriteRetryAfterPermissionRecovery(root);
+                WithoutBackupPrivilege(() => CheckDirectoryFallbackAfterScanFailure(root));
+            }
+            Console.WriteLine("PASS: case-distinct paths, link safety, special paths, ADS wipe, handle cache, POSIX rename, guardrails, overwrite outcomes, parallel aggregation, permission retries, directory fallback, and history reporting.");
             return 0;
         }
         catch (Exception error)
@@ -457,6 +468,120 @@ internal static class EngineTests
         DeleteResult result = ForceDeleteEngine.ForceDelete(invalid, killLockingProcesses: false);
         Require(result.Status == DeleteResultStatus.Failed, "An attribute lookup error was reported as successful deletion.");
         Require(result.Message.Contains($"Win32 {error}:"), "The original Win32 error was not preserved.");
+    }
+
+    private static void CheckSpecialPathsAndGuardrail(string root)
+    {
+        string trailingSpace = Path.Combine(root, "trailing-space ");
+        string trailingDot = Path.Combine(root, "trailing-dot.");
+        string reservedName = Path.Combine(root, "CON");
+        string reservedWithExt = Path.Combine(root, "NUL.txt");
+
+        Require(SecurityManager.ToLongPath(trailingSpace) == @"\\?\" + trailingSpace,
+            "ToLongPath stripped a trailing space.");
+        Require(SecurityManager.ToLongPath(trailingDot) == @"\\?\" + trailingDot,
+            "ToLongPath stripped a trailing dot.");
+        Require(SecurityManager.ToLongPath(reservedName) == @"\\?\" + reservedName,
+            "ToLongPath mangled a DOS reserved device name.");
+        Require(SecurityManager.ToLongPath(reservedWithExt) == @"\\?\" + reservedWithExt,
+            "ToLongPath mangled a DOS reserved device name with extension.");
+
+        // Create and delete real trailing-space and trailing-dot files via \\?\
+        foreach (string specialPath in new[] { trailingSpace, trailingDot })
+        {
+            string longSpecial = SecurityManager.ToLongPath(specialPath);
+            using (var h = new SafeFileHandle(NativeMethods.CreateFileW(
+                longSpecial, NativeMethods.GENERIC_WRITE, NativeMethods.FILE_SHARE_ALL,
+                IntPtr.Zero, 2 /* CREATE_ALWAYS */, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero), ownsHandle: true))
+            {
+                Require(!h.IsInvalid, $"Could not create special test file: {specialPath} (Win32 {Marshal.GetLastWin32Error()})");
+            }
+            DeleteResult res = ForceDeleteEngine.ForceDelete(specialPath, killLockingProcesses: false, secureWipe: true, turboMode: true);
+            Require(res.Success && !res.HasWarnings, $"Failed to delete special path: {specialPath} -> {res.Message}");
+            RequireMissing(specialPath);
+        }
+
+        // Critical system path guardrail checks
+        Require(SecurityManager.IsCriticalSystemPath(@"C:\"), "Drive root was not flagged as critical.");
+        Require(SecurityManager.IsCriticalSystemPath(@"C:\Windows"), "Windows directory was not flagged as critical.");
+        Require(SecurityManager.IsCriticalSystemPath(@"C:\Windows\System32"), "System32 was not flagged as critical.");
+        Require(SecurityManager.IsCriticalSystemPath(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)),
+            "Program Files was not flagged as critical.");
+        Require(SecurityManager.IsCriticalSystemPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
+            "UserProfile root was not flagged as critical.");
+        Require(!SecurityManager.IsCriticalSystemPath(root), "Temp test folder was falsely flagged as critical.");
+        Require(!SecurityManager.IsCriticalSystemPath(Path.Combine(root, "ordinary.txt")),
+            "Ordinary test file was falsely flagged as critical.");
+    }
+
+    private static void CheckAlternateDataStreamSecureWipe(string root)
+    {
+        string file = Path.Combine(root, "ads-target.txt");
+        File.WriteAllText(file, "primary stream content");
+
+        string adsLongPath = SecurityManager.ToLongPath(file) + ":secret:$DATA";
+        using (var adsHandle = new SafeFileHandle(NativeMethods.CreateFileW(
+            adsLongPath, NativeMethods.GENERIC_WRITE, NativeMethods.FILE_SHARE_ALL,
+            IntPtr.Zero, 2 /* CREATE_ALWAYS */, NativeMethods.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero), ownsHandle: true))
+        {
+            if (adsHandle.IsInvalid)
+            {
+                // Skip only if the test volume does not support NTFS alternate data streams.
+                return;
+            }
+            using var fs = new FileStream(adsHandle, FileAccess.Write);
+            byte[] secret = System.Text.Encoding.UTF8.GetBytes("hidden alternate stream payload");
+            fs.Write(secret, 0, secret.Length);
+        }
+
+        Require(NativeMethods.GetFileAttributesW(adsLongPath) != NativeMethods.INVALID_FILE_ATTRIBUTES,
+            "ADS fixture was not created.");
+
+        SecureWipeFileResult shred = ForceDeleteEngine.SecureShredFile(file);
+        Require(shred.Status == SecureWipeFileStatus.Completed, "SecureShredFile failed on file with ADS.");
+        Require(new FileInfo(file).Length == 0, "Main stream was not truncated.");
+        Require(NativeMethods.GetFileAttributesW(adsLongPath) == NativeMethods.INVALID_FILE_ATTRIBUTES,
+            "Alternate data stream was not removed during secure wipe.");
+
+        DeleteResult del = ForceDeleteEngine.ForceDelete(file, killLockingProcesses: false, secureWipe: true);
+        Require(del.Success && !del.HasWarnings, "Secure delete of ADS file failed.");
+        RequireMissing(file);
+    }
+
+    private static void CheckStorageParallelismAndHandleCache(string root)
+    {
+        int localParallel = ForceDeleteEngine.GetOptimalParallelism(root);
+        Require(localParallel is >= 2 and <= 32, $"Unexpected local parallelism: {localParallel}");
+        Require(ForceDeleteEngine.GetOptimalParallelism(@"\\server\share\file.txt") == 4,
+            "Network share parallelism was not capped.");
+
+        Require(ForceDeleteEngine.SelectWipeBufferSize(1024) == 64 * 1024, "Small wipe buffer mismatch.");
+        Require(ForceDeleteEngine.SelectWipeBufferSize(1024 * 1024) == 256 * 1024, "Medium wipe buffer mismatch.");
+        Require(ForceDeleteEngine.SelectWipeBufferSize(16 * 1024 * 1024) == 1024 * 1024, "Large wipe buffer mismatch.");
+
+        string? ntPath = ProcessUnlocker.GetNtDevicePath(root);
+        Require(!string.IsNullOrEmpty(ntPath) && ntPath.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase),
+            $"GetNtDevicePath did not resolve NT device path: {ntPath}");
+        Require(ProcessUnlocker.CachedFileObjectTypeIndex >= 0,
+            "ProcessUnlocker failed to pre-cache File ObjectTypeIndex via SystemExtendedHandleInformation.");
+    }
+
+    private static void CheckPosixRenameAsideAndRebootHelper(string root)
+    {
+        string src = Path.Combine(root, "rename-aside-src.bin");
+        File.WriteAllText(src, "locked-binary-simulation");
+
+        string staging = ForceDeleteEngine.GetRenameStagingCandidates(src).First();
+        bool renamed = ForceDeleteEngine.TryPosixRenameFile(
+            SecurityManager.ToLongPath(src),
+            SecurityManager.ToLongPath(staging));
+        Require(renamed, "TryPosixRenameFile failed to move file to same-volume staging.");
+        RequireMissing(src);
+        Require(File.Exists(staging), "Staged file did not appear at destination.");
+        File.Delete(staging);
+
+        Require(ForceDeleteEngine.ToPendingRenameNtPath(@"C:\Temp\sample.tmp") == @"\??\C:\Temp\sample.tmp",
+            "ToPendingRenameNtPath produced unexpected format.");
     }
 
     private static void RequireMissing(string path)

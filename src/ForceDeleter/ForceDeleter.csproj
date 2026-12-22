@@ -10,7 +10,8 @@
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <AssemblyName>ForceDeleter</AssemblyName>
     <RootNamespace>ForceDeleter</RootNamespace>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
     <!-- Performance & Deployment Optimization -->
     <PublishSingleFile>true</PublishSingleFile>

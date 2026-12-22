@@ -1,13 +1,15 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace ForceDeleter;
 
 /// <summary>
 /// Privilege escalation manager based on techniques from NanaRun (MinSudo).
 /// Enables Windows privileges (SeDebug, SeTakeOwnership, SeBackup, etc.) and
-/// allows stealing and impersonating NT AUTHORITY\SYSTEM and TrustedInstaller tokens.
+/// caches duplicated NT AUTHORITY\SYSTEM / TrustedInstaller impersonation tokens
+/// to avoid repeated SCM/service startup overhead during batch Tier 3 deletions.
 /// </summary>
 public static class PrivilegeManager
 {
@@ -20,6 +22,18 @@ public static class PrivilegeManager
         NativeMethods.SE_SECURITY_NAME,
         NativeMethods.SE_IMPERSONATE_NAME
     ];
+
+    private const long CachedTokenTtlMs = 5 * 60 * 1000; // 5 minutes
+    private static readonly object TokenLock = new();
+    private static IntPtr _cachedToken = IntPtr.Zero;
+    private static bool _cachedTokenIsTrustedInstaller;
+    private static long _cachedTokenTick;
+    private static int _privilegesPrimed;
+
+    static PrivilegeManager()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => ClearCachedToken();
+    }
 
     /// <summary>
     /// Enables all critical privileges in the current process access token.
@@ -56,7 +70,18 @@ public static class PrivilegeManager
             NativeMethods.CloseHandle(hToken);
         }
 
+        if (allSuccess)
+            Volatile.Write(ref _privilegesPrimed, 1);
+
         return allSuccess;
+    }
+
+    private static void EnsurePrivilegesPrimed(Action<string>? log)
+    {
+        if (Volatile.Read(ref _privilegesPrimed) == 0)
+        {
+            EnableAllPrivileges(log);
+        }
     }
 
     private static bool EnablePrivilege(IntPtr hToken, string privilegeName)
@@ -91,75 +116,20 @@ public static class PrivilegeManager
     /// </summary>
     public static bool ImpersonateSystem(Action<string>? log = null)
     {
-        EnableAllPrivileges(null);
+        EnsurePrivilegesPrimed(null);
 
-        // Find lsass.exe or winlogon.exe
-        string[] targetProcessNames = ["lsass", "winlogon"];
-        foreach (var procName in targetProcessNames)
+        IntPtr hImpersonationToken = AcquireSystemToken(log);
+        if (hImpersonationToken == IntPtr.Zero)
+            return false;
+
+        try
         {
-            var processes = Process.GetProcessesByName(procName);
-            foreach (var proc in processes)
-            {
-                try
-                {
-                    IntPtr hProc = NativeMethods.OpenProcess(
-                        NativeMethods.PROCESS_QUERY_INFORMATION | NativeMethods.PROCESS_DUP_HANDLE,
-                        false, (uint)proc.Id);
-
-                    if (hProc == IntPtr.Zero || hProc == NativeMethods.INVALID_HANDLE_VALUE)
-                        continue;
-
-                    try
-                    {
-                        if (NativeMethods.OpenProcessToken(
-                                hProc,
-                                NativeMethods.TOKEN_DUPLICATE | NativeMethods.TOKEN_IMPERSONATE | NativeMethods.TOKEN_QUERY,
-                                out IntPtr hToken))
-                        {
-                            try
-                            {
-                                if (NativeMethods.DuplicateTokenEx(
-                                        hToken,
-                                        NativeMethods.TOKEN_ALL_ACCESS,
-                                        IntPtr.Zero,
-                                        NativeMethods.SecurityImpersonation,
-                                        NativeMethods.TokenImpersonation,
-                                        out IntPtr hImpersonationToken))
-                                {
-                                    try
-                                    {
-                                        if (NativeMethods.ImpersonateLoggedOnUser(hImpersonationToken))
-                                        {
-                                            log?.Invoke($"[+] Impersonated SYSTEM via {proc.ProcessName} (PID: {proc.Id})");
-                                            return true;
-                                        }
-                                    }
-                                    finally
-                                    {
-                                        NativeMethods.CloseHandle(hImpersonationToken);
-                                    }
-                                }
-                            }
-                            finally
-                            {
-                                NativeMethods.CloseHandle(hToken);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        NativeMethods.CloseHandle(hProc);
-                    }
-                }
-                catch
-                {
-                    // Continue searching
-                }
-            }
+            return NativeMethods.ImpersonateLoggedOnUser(hImpersonationToken);
         }
-
-        log?.Invoke("[-] Failed to impersonate SYSTEM");
-        return false;
+        finally
+        {
+            NativeMethods.CloseHandle(hImpersonationToken);
+        }
     }
 
     /// <summary>
@@ -168,14 +138,222 @@ public static class PrivilegeManager
     /// </summary>
     public static bool ImpersonateTrustedInstaller(Action<string>? log = null)
     {
-        // Must first enable SeDebugPrivilege
-        EnableAllPrivileges(null);
+        EnsurePrivilegesPrimed(null);
 
+        IntPtr hImpersonationToken = AcquireTrustedInstallerToken(log);
+        if (hImpersonationToken == IntPtr.Zero)
+            return false;
+
+        try
+        {
+            if (NativeMethods.ImpersonateLoggedOnUser(hImpersonationToken))
+            {
+                log?.Invoke("[✓] Successfully impersonating NT SERVICE\\TrustedInstaller!");
+                return true;
+            }
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(hImpersonationToken);
+        }
+
+        log?.Invoke("[-] Failed to impersonate TrustedInstaller");
+        return false;
+    }
+
+    /// <summary>
+    /// Reverts thread impersonation back to the original process identity.
+    /// </summary>
+    public static void Revert()
+    {
+        NativeMethods.RevertToSelf();
+    }
+
+    /// <summary>
+    /// Releases any cached impersonation token handle.
+    /// </summary>
+    public static void ClearCachedToken()
+    {
+        lock (TokenLock)
+        {
+            if (_cachedToken != IntPtr.Zero)
+            {
+                NativeMethods.CloseHandle(_cachedToken);
+                _cachedToken = IntPtr.Zero;
+                _cachedTokenIsTrustedInstaller = false;
+                _cachedTokenTick = 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Executes an action with the highest possible privileges (TrustedInstaller -> SYSTEM -> Admin),
+    /// reusing a cached impersonation token handle across batch operations.
+    /// </summary>
+    public static T RunWithHighestPrivileges<T>(Func<T> action, Action<string>? log = null)
+    {
+        EnsurePrivilegesPrimed(log);
+
+        bool impersonated = false;
+        try
+        {
+            impersonated = ImpersonateCachedOrAcquireHighest(log);
+            return action();
+        }
+        finally
+        {
+            if (impersonated)
+            {
+                Revert();
+            }
+        }
+    }
+
+    public static void RunWithHighestPrivileges(Action action, Action<string>? log = null)
+    {
+        RunWithHighestPrivileges<bool>(() =>
+        {
+            action();
+            return true;
+        }, log);
+    }
+
+    private static bool ImpersonateCachedOrAcquireHighest(Action<string>? log)
+    {
+        lock (TokenLock)
+        {
+            if (_cachedToken != IntPtr.Zero &&
+                (Environment.TickCount64 - _cachedTokenTick) < CachedTokenTtlMs)
+            {
+                if (NativeMethods.ImpersonateLoggedOnUser(_cachedToken))
+                {
+                    return true;
+                }
+
+                // Cached handle became invalid; dispose and re-acquire once below.
+                NativeMethods.CloseHandle(_cachedToken);
+                _cachedToken = IntPtr.Zero;
+                _cachedTokenIsTrustedInstaller = false;
+            }
+        }
+
+        // Acquire outside lock so slow SCM / service startup does not block unrelated calls unnecessarily,
+        // then store and impersonate under lock to guarantee lifetime safety.
+        bool isTi = true;
+        IntPtr newToken = AcquireTrustedInstallerToken(log);
+        if (newToken == IntPtr.Zero)
+        {
+            isTi = false;
+            log?.Invoke("[i] Fallback to SYSTEM impersonation...");
+            newToken = AcquireSystemToken(log);
+        }
+
+        if (newToken == IntPtr.Zero)
+            return false;
+
+        lock (TokenLock)
+        {
+            if (_cachedToken != IntPtr.Zero)
+            {
+                // Prefer keeping an existing TrustedInstaller token over a SYSTEM fallback.
+                if (_cachedTokenIsTrustedInstaller && !isTi &&
+                    NativeMethods.ImpersonateLoggedOnUser(_cachedToken))
+                {
+                    NativeMethods.CloseHandle(newToken);
+                    return true;
+                }
+
+                NativeMethods.CloseHandle(_cachedToken);
+            }
+
+            _cachedToken = newToken;
+            _cachedTokenIsTrustedInstaller = isTi;
+            _cachedTokenTick = Environment.TickCount64;
+
+            if (NativeMethods.ImpersonateLoggedOnUser(_cachedToken))
+            {
+                if (isTi)
+                    log?.Invoke("[✓] Successfully impersonating NT SERVICE\\TrustedInstaller!");
+                return true;
+            }
+
+            NativeMethods.CloseHandle(_cachedToken);
+            _cachedToken = IntPtr.Zero;
+            _cachedTokenIsTrustedInstaller = false;
+            return false;
+        }
+    }
+
+    private static IntPtr AcquireSystemToken(Action<string>? log)
+    {
+        string[] targetProcessNames = ["lsass", "winlogon"];
+        foreach (var procName in targetProcessNames)
+        {
+            var processes = Process.GetProcessesByName(procName);
+            foreach (var proc in processes)
+            {
+                using (proc)
+                {
+                    try
+                    {
+                        IntPtr hProc = NativeMethods.OpenProcess(
+                            NativeMethods.PROCESS_QUERY_INFORMATION | NativeMethods.PROCESS_DUP_HANDLE,
+                            false, (uint)proc.Id);
+
+                        if (hProc == IntPtr.Zero || hProc == NativeMethods.INVALID_HANDLE_VALUE)
+                            continue;
+
+                        try
+                        {
+                            if (NativeMethods.OpenProcessToken(
+                                    hProc,
+                                    NativeMethods.TOKEN_DUPLICATE | NativeMethods.TOKEN_IMPERSONATE | NativeMethods.TOKEN_QUERY,
+                                    out IntPtr hToken))
+                            {
+                                try
+                                {
+                                    if (NativeMethods.DuplicateTokenEx(
+                                            hToken,
+                                            NativeMethods.TOKEN_ALL_ACCESS,
+                                            IntPtr.Zero,
+                                            NativeMethods.SecurityImpersonation,
+                                            NativeMethods.TokenImpersonation,
+                                            out IntPtr hImpersonationToken))
+                                    {
+                                        log?.Invoke($"[+] Impersonated SYSTEM via {proc.ProcessName} (PID: {proc.Id})");
+                                        return hImpersonationToken;
+                                    }
+                                }
+                                finally
+                                {
+                                    NativeMethods.CloseHandle(hToken);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            NativeMethods.CloseHandle(hProc);
+                        }
+                    }
+                    catch
+                    {
+                        // Continue searching
+                    }
+                }
+            }
+        }
+
+        log?.Invoke("[-] Failed to impersonate SYSTEM");
+        return IntPtr.Zero;
+    }
+
+    private static unsafe IntPtr AcquireTrustedInstallerToken(Action<string>? log)
+    {
         IntPtr hSCM = NativeMethods.OpenSCManagerW(null, null, NativeMethods.SC_MANAGER_ALL_ACCESS);
         if (hSCM == IntPtr.Zero)
         {
             log?.Invoke($"[!] Failed to open SCM: {Marshal.GetLastWin32Error()}");
-            return false;
+            return IntPtr.Zero;
         }
 
         IntPtr hService = IntPtr.Zero;
@@ -187,7 +365,7 @@ public static class PrivilegeManager
             if (hService == IntPtr.Zero)
             {
                 log?.Invoke($"[!] Failed to open TrustedInstaller service: {Marshal.GetLastWin32Error()}");
-                return false;
+                return IntPtr.Zero;
             }
 
             // Start the service if not running
@@ -196,51 +374,46 @@ public static class PrivilegeManager
             // Wait for service to run and obtain its PID
             int attempts = 0;
             uint tiPid = 0;
-            int bufferSize = Marshal.SizeOf<NativeMethods.SERVICE_STATUS_PROCESS>();
-            IntPtr statusBuffer = Marshal.AllocHGlobal(bufferSize);
+            var status = new NativeMethods.SERVICE_STATUS_PROCESS();
+            uint bufferSize = (uint)sizeof(NativeMethods.SERVICE_STATUS_PROCESS);
 
-            try
+            while (attempts++ < 30) // Up to 3 seconds
             {
-                while (attempts++ < 30) // Up to 3 seconds
+                if (NativeMethods.QueryServiceStatusEx(
+                        hService, 0, (IntPtr)(&status),
+                        bufferSize, out _))
                 {
-                    if (NativeMethods.QueryServiceStatusEx(
-                            hService, 0, statusBuffer,
-                            (uint)bufferSize, out _))
+                    if (status.dwCurrentState == NativeMethods.SERVICE_RUNNING && status.dwProcessId != 0)
                     {
-                        var status = Marshal.PtrToStructure<NativeMethods.SERVICE_STATUS_PROCESS>(statusBuffer);
-                        if (status.dwCurrentState == NativeMethods.SERVICE_RUNNING && status.dwProcessId != 0)
-                        {
-                            tiPid = status.dwProcessId;
-                            break;
-                        }
+                        tiPid = status.dwProcessId;
+                        break;
                     }
-                    System.Threading.Thread.Sleep(100);
                 }
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(statusBuffer);
+                Thread.Sleep(100);
             }
 
             if (tiPid == 0)
             {
-                // Fallback: check if TrustedInstaller process is already running
                 var tiProcs = Process.GetProcessesByName("TrustedInstaller");
-                if (tiProcs.Length > 0)
+                try
                 {
-                    tiPid = (uint)tiProcs[0].Id;
+                    if (tiProcs.Length > 0)
+                        tiPid = (uint)tiProcs[0].Id;
+                }
+                finally
+                {
+                    foreach (var p in tiProcs) p.Dispose();
                 }
             }
 
             if (tiPid == 0)
             {
                 log?.Invoke("[-] TrustedInstaller service failed to start");
-                return false;
+                return IntPtr.Zero;
             }
 
             log?.Invoke($"[+] TrustedInstaller service running (PID: {tiPid})");
 
-            // Open TrustedInstaller process & duplicate token
             IntPtr hProc = NativeMethods.OpenProcess(
                 NativeMethods.PROCESS_QUERY_INFORMATION | NativeMethods.PROCESS_DUP_HANDLE,
                 false, tiPid);
@@ -248,7 +421,7 @@ public static class PrivilegeManager
             if (hProc == IntPtr.Zero)
             {
                 log?.Invoke($"[!] Failed to open TrustedInstaller process: {Marshal.GetLastWin32Error()}");
-                return false;
+                return IntPtr.Zero;
             }
 
             try
@@ -268,18 +441,7 @@ public static class PrivilegeManager
                                 NativeMethods.TokenImpersonation,
                                 out IntPtr hImpersonationToken))
                         {
-                            try
-                            {
-                                if (NativeMethods.ImpersonateLoggedOnUser(hImpersonationToken))
-                                {
-                                    log?.Invoke("[✓] Successfully impersonating NT SERVICE\\TrustedInstaller!");
-                                    return true;
-                                }
-                            }
-                            finally
-                            {
-                                NativeMethods.CloseHandle(hImpersonationToken);
-                            }
+                            return hImpersonationToken;
                         }
                     }
                     finally
@@ -300,52 +462,6 @@ public static class PrivilegeManager
             NativeMethods.CloseServiceHandle(hSCM);
         }
 
-        log?.Invoke("[-] Failed to impersonate TrustedInstaller");
-        return false;
-    }
-
-    /// <summary>
-    /// Reverts thread impersonation back to the original process identity.
-    /// </summary>
-    public static void Revert()
-    {
-        NativeMethods.RevertToSelf();
-    }
-
-    /// <summary>
-    /// Executes an action with the highest possible privileges (TrustedInstaller -> SYSTEM -> Admin).
-    /// </summary>
-    public static T RunWithHighestPrivileges<T>(Func<T> action, Action<string>? log = null)
-    {
-        EnableAllPrivileges(log);
-
-        bool impersonated = false;
-        try
-        {
-            impersonated = ImpersonateTrustedInstaller(log);
-            if (!impersonated)
-            {
-                log?.Invoke("[i] Fallback to SYSTEM impersonation...");
-                impersonated = ImpersonateSystem(log);
-            }
-
-            return action();
-        }
-        finally
-        {
-            if (impersonated)
-            {
-                Revert();
-            }
-        }
-    }
-
-    public static void RunWithHighestPrivileges(Action action, Action<string>? log = null)
-    {
-        RunWithHighestPrivileges<bool>(() =>
-        {
-            action();
-            return true;
-        }, log);
+        return IntPtr.Zero;
     }
 }

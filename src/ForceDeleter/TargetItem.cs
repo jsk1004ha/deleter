@@ -43,12 +43,18 @@ public class TargetItem
 
     public TargetItem(string path)
     {
-        FullPath = Path.GetFullPath(path.Trim('\"', ' '));
+        string trimmed = path.Trim('\"');
+        if (!SecurityManager.NeedsLiteralExtendedPrefix(trimmed))
+            trimmed = trimmed.Trim(' ');
+        FullPath = SecurityManager.ResolveTargetPath(trimmed);
         Name = Path.GetFileName(FullPath);
         if (string.IsNullOrEmpty(Name))
             Name = FullPath; // Root drive like C:\
 
-        IsDirectory = Directory.Exists(FullPath);
+        uint nativeAttrs = NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(FullPath));
+        IsDirectory = nativeAttrs != NativeMethods.INVALID_FILE_ATTRIBUTES
+            ? (nativeAttrs & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0
+            : Directory.Exists(FullPath);
 
         if (IsDirectory)
         {

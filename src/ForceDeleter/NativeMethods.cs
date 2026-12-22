@@ -12,7 +12,7 @@ namespace ForceDeleter;
 /// - ForcedDeleteFiles (MoveFileEx reboot scheduling)
 /// - RickStrahl/DeleteFiles (Long path & attribute manipulation)
 /// </summary>
-internal static class NativeMethods
+internal static partial class NativeMethods
 {
     // ==========================================
     // Process & Token Access
@@ -62,11 +62,12 @@ internal static class NativeMethods
 
     public const uint OPEN_EXISTING = 3;
 
-    public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    public const uint FILE_FLAG_OPEN_NO_RECALL = 0x00100000;
     public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    public const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
     public const uint FILE_FLAG_DELETE_ON_CLOSE = 0x04000000;
-    public const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
     public const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
+    public const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
 
     public const uint FILE_ATTRIBUTE_READONLY = 0x01;
     public const uint FILE_ATTRIBUTE_HIDDEN = 0x02;
@@ -74,12 +75,18 @@ internal static class NativeMethods
     public const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
     public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
     public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
+    public const uint FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000;
+    public const uint FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000;
     public const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
     public const int ERROR_FILE_NOT_FOUND = 2;
     public const int ERROR_PATH_NOT_FOUND = 3;
     public const int ERROR_ACCESS_DENIED = 5;
     public const int ERROR_NO_MORE_FILES = 18;
+    public const int ERROR_HANDLE_EOF = 38;
     public const int FileAttributeTagInfo = 9;
+
+    public const uint IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003;
+    public const uint IO_REPARSE_TAG_SYMLINK = 0xA000000C;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FILE_ATTRIBUTE_TAG_INFO
@@ -98,16 +105,54 @@ internal static class NativeMethods
     public const uint FILE_TYPE_PIPE = 0x0003;
 
     // ==========================================
+    // Storage & Reparse IOCTLs
+    // ==========================================
+    public const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
+    public const uint StorageDeviceSeekPenaltyProperty = 7;
+    public const uint PropertyStandardQuery = 0;
+    public const uint DRIVE_REMOTE = 4;
+
+    public const uint FSCTL_DELETE_REPARSE_POINT = 0x000900AC;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct STORAGE_PROPERTY_QUERY
+    {
+        public uint PropertyId;
+        public uint QueryType;
+        public uint AdditionalParameters;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DEVICE_SEEK_PENALTY_DESCRIPTOR
+    {
+        public uint Version;
+        public uint Size;
+        public byte IncursSeekPenalty;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct REPARSE_DATA_BUFFER_HEADER
+    {
+        public uint ReparseTag;
+        public ushort ReparseDataLength;
+        public ushort Reserved;
+    }
+
+    // ==========================================
     // NtSetInformationFile & NT Status
     // ==========================================
     public const uint FileDispositionInformation = 13;
     public const uint FileDispositionInformationEx = 64;
     public const int FileDispositionInfoEx = 21;
+    public const int FileRenameInfoEx = 22;
     public const uint FILE_DISPOSITION_FLAG_DELETE = 0x1;
     public const uint FILE_DISPOSITION_FLAG_POSIX_SEMANTICS = 0x2;
     public const uint FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK = 0x4;
     public const uint FILE_DISPOSITION_FLAG_ON_CLOSE = 0x8;
     public const uint FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE = 0x10;
+
+    public const uint FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001;
+    public const uint FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x00000002;
 
     public const int SystemHandleInformation = 16;
     public const int SystemExtendedHandleInformation = 64;
@@ -119,11 +164,18 @@ internal static class NativeMethods
     // Services & SCM
     // ==========================================
     public const uint SC_MANAGER_CONNECT = 0x0001;
+    public const uint SC_MANAGER_ENUMERATE_SERVICE = 0x0004;
     public const uint SC_MANAGER_ALL_ACCESS = 0xF003F;
     public const uint SERVICE_START = 0x0010;
+    public const uint SERVICE_STOP = 0x0020;
     public const uint SERVICE_QUERY_STATUS = 0x0004;
     public const uint SERVICE_RUNNING = 4;
     public const uint SERVICE_STOPPED = 1;
+    public const uint SERVICE_CONTROL_STOP = 0x00000001;
+    public const uint SERVICE_WIN32_OWN_PROCESS = 0x00000010;
+    public const uint SERVICE_WIN32 = 0x00000030;
+    public const uint SERVICE_ACTIVE = 0x00000001;
+    public const int SC_ENUM_PROCESS_INFO = 0;
 
     public const int SecurityImpersonation = 2;
     public const int TokenImpersonation = 2;
@@ -181,14 +233,22 @@ internal static class NativeMethods
     [StructLayout(LayoutKind.Sequential)]
     public struct FILE_DISPOSITION_INFORMATION
     {
-        [MarshalAs(UnmanagedType.U1)]
-        public bool DeleteFile;
+        public byte DeleteFile;
     }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FILE_DISPOSITION_INFORMATION_EX
     {
         public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILE_RENAME_INFO_EX_HEADER
+    {
+        public uint Flags;
+        public IntPtr RootDirectory;
+        public uint FileNameLength;
+        public ushort FirstChar;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -237,6 +297,18 @@ internal static class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_STATUS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct SERVICE_STATUS_PROCESS
     {
         public uint dwServiceType;
@@ -248,6 +320,14 @@ internal static class NativeMethods
         public uint dwWaitHint;
         public uint dwProcessId;
         public uint dwServiceFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ENUM_SERVICE_STATUS_PROCESS
+    {
+        public IntPtr lpServiceName;
+        public IntPtr lpDisplayName;
+        public SERVICE_STATUS_PROCESS ServiceStatusProcess;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -273,11 +353,12 @@ internal static class NativeMethods
     }
 
     // ==========================================
-    // Native FindFirstFileEx / Fast Traversal
+    // Native FindFirstFileEx / Streams Traversal
     // ==========================================
     public const int FindExInfoBasic = 1;
     public const int FindExSearchNameMatch = 0;
     public const int FIND_FIRST_EX_LARGE_FETCH = 2;
+    public const int FindStreamInfoStandard = 0;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct WIN32_FIND_DATA
@@ -296,8 +377,16 @@ internal static class NativeMethods
         public string cAlternateFileName;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WIN32_FIND_STREAM_DATA
+    {
+        public long StreamSize;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)]
+        public string cStreamName;
+    }
+
     // ==========================================
-    // DLL Imports: kernel32.dll
+    // P/Invokes: kernel32.dll
     // ==========================================
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr FindFirstFileExW(
@@ -312,160 +401,234 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool FindNextFileW(IntPtr hFindFile, out WIN32_FIND_DATA lpFindFileData);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool FindClose(IntPtr hFindFile);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool CloseHandle(IntPtr hObject);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool DuplicateHandle(
-        IntPtr hSourceProcessHandle, IntPtr hSourceHandle,
-        IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle,
-        uint dwDesiredAccess, bool bInheritHandle, uint dwOptions);
-
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr GetCurrentProcess();
-
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindFirstStreamW(
+        string lpFileName,
+        int InfoLevel,
+        out WIN32_FIND_STREAM_DATA lpFindStreamData,
+        uint dwFlags);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern IntPtr CreateFileW(
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FindNextStreamW(IntPtr hFindStream, out WIN32_FIND_STREAM_DATA lpFindStreamData);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool FindClose(IntPtr hFindFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial IntPtr OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseHandle(IntPtr hObject);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DuplicateHandle(
+        IntPtr hSourceProcessHandle, IntPtr hSourceHandle,
+        IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle,
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwOptions);
+
+    [LibraryImport("kernel32.dll")]
+    public static partial IntPtr GetCurrentProcess();
+
+    [LibraryImport("kernel32.dll")]
+    public static partial IntPtr GetCurrentThread();
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial IntPtr CreateFileW(
         string lpFileName, uint dwDesiredAccess, uint dwShareMode,
         IntPtr lpSecurityAttributes, uint dwCreationDisposition,
         uint dwFlagsAndAttributes, IntPtr hTemplateFile);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
+    public static partial bool SetFileAttributesW(string lpFileName, uint dwFileAttributes);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern uint GetFileAttributesW(string lpFileName);
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint GetFileAttributesW(string lpFileName);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetFileInformationByHandleEx(
+    public static partial bool GetFileInformationByHandleEx(
         SafeFileHandle hFile, int fileInformationClass,
         out FILE_ATTRIBUTE_TAG_INFO fileInformation, uint bufferSize);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool MoveFileExW(string lpExistingFileName, string? lpNewFileName, uint dwFlags);
+    public static partial bool MoveFileExW(string lpExistingFileName, string? lpNewFileName, uint dwFlags);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool RemoveDirectoryW(string lpPathName);
+    public static partial bool RemoveDirectoryW(string lpPathName);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool DeleteFileW(string lpFileName);
+    public static partial bool DeleteFileW(string lpFileName);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern uint QueryDosDeviceW(string lpDeviceName, [Out] System.Text.StringBuilder lpTargetPath, uint ucchMax);
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint QueryDosDeviceW(string lpDeviceName, [Out] char[] lpTargetPath, uint ucchMax);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern uint GetFileType(IntPtr hFile);
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint GetDriveTypeW(string lpRootPathName);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial uint GetFileType(IntPtr hFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetFileInformationByHandle(
+    public static partial bool SetFileInformationByHandle(
         IntPtr hFile,
         int FileInformationClass,
         ref FILE_DISPOSITION_INFO_EX lpFileInformation,
         uint dwBufferSize);
 
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetFileInformationByHandle(
+        IntPtr hFile,
+        int FileInformationClass,
+        IntPtr lpFileInformation,
+        uint dwBufferSize);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DeviceIoControl(
+        IntPtr hDevice,
+        uint dwIoControlCode,
+        ref STORAGE_PROPERTY_QUERY lpInBuffer,
+        uint nInBufferSize,
+        out DEVICE_SEEK_PENALTY_DESCRIPTOR lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DeviceIoControl(
+        IntPtr hDevice,
+        uint dwIoControlCode,
+        ref REPARSE_DATA_BUFFER_HEADER lpInBuffer,
+        uint nInBufferSize,
+        IntPtr lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial IntPtr LocalFree(IntPtr hMem);
+
     // ==========================================
-    // DLL Imports: ntdll.dll
+    // P/Invokes: ntdll.dll
     // ==========================================
-    [DllImport("ntdll.dll")]
-    public static extern int NtSetInformationFile(
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtSetInformationFile(
         IntPtr FileHandle, ref IO_STATUS_BLOCK IoStatusBlock,
         ref FILE_DISPOSITION_INFORMATION FileInformation,
         uint Length, uint FileInformationClass);
 
-    [DllImport("ntdll.dll")]
-    public static extern int NtSetInformationFile(
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtSetInformationFile(
         IntPtr FileHandle, ref IO_STATUS_BLOCK IoStatusBlock,
         ref FILE_DISPOSITION_INFORMATION_EX FileInformation,
         uint Length, uint FileInformationClass);
 
-    [DllImport("ntdll.dll")]
-    public static extern int NtQuerySystemInformation(
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtQuerySystemInformation(
         int SystemInformationClass, IntPtr SystemInformation,
         int SystemInformationLength, out int ReturnLength);
 
-    [DllImport("ntdll.dll")]
-    public static extern int NtQueryObject(
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtQueryObject(
         IntPtr Handle, int ObjectInformationClass,
         IntPtr ObjectInformation, int ObjectInformationLength,
         out int ReturnLength);
 
     // ==========================================
-    // DLL Imports: advapi32.dll
+    // P/Invokes: advapi32.dll
     // ==========================================
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+    public static partial bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool DuplicateTokenEx(
+    public static partial bool DuplicateTokenEx(
         IntPtr hExistingToken, uint dwDesiredAccess,
         IntPtr lpTokenAttributes, int ImpersonationLevel,
         int TokenType, out IntPtr phNewToken);
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool LookupPrivilegeValueW(
+    public static partial bool LookupPrivilegeValueW(
         string? lpSystemName, string lpName, out LUID lpLuid);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool AdjustTokenPrivileges(
-        IntPtr TokenHandle, bool DisableAllPrivileges,
+    public static partial bool AdjustTokenPrivileges(
+        IntPtr TokenHandle,
+        [MarshalAs(UnmanagedType.Bool)] bool DisableAllPrivileges,
         ref TOKEN_PRIVILEGES NewState, uint BufferLength,
         IntPtr PreviousState, IntPtr ReturnLength);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool ImpersonateLoggedOnUser(IntPtr hToken);
+    public static partial bool ImpersonateLoggedOnUser(IntPtr hToken);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetThreadToken(IntPtr ThreadHandle, IntPtr TokenHandle);
+    public static partial bool SetThreadToken(IntPtr ThreadHandle, IntPtr TokenHandle);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool RevertToSelf();
+    public static partial bool RevertToSelf();
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
 
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    public static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool StartServiceW(IntPtr hService, uint dwNumServiceArgs, IntPtr lpServiceArgVectors);
+    public static partial bool StartServiceW(IntPtr hService, uint dwNumServiceArgs, IntPtr lpServiceArgVectors);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool QueryServiceStatusEx(
+    public static partial bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool QueryServiceStatusEx(
         IntPtr hService, int InfoLevel, IntPtr lpBuffer,
         uint cbBufSize, out uint pcbBytesNeeded);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool CloseServiceHandle(IntPtr hSCObject);
+    public static partial bool EnumServicesStatusExW(
+        IntPtr hSCManager,
+        int InfoLevel,
+        uint dwServiceType,
+        uint dwServiceState,
+        IntPtr lpServices,
+        uint cbBufSize,
+        out uint pcbBytesNeeded,
+        out uint lpServicesReturned,
+        ref uint lpResumeHandle,
+        IntPtr pszGroupName);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern uint SetNamedSecurityInfoW(
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseServiceHandle(IntPtr hSCObject);
+
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint SetNamedSecurityInfoW(
         string pObjectName,
         int ObjectType,
         uint SecurityInfo,
@@ -474,23 +637,20 @@ internal static class NativeMethods
         IntPtr pDacl,
         IntPtr pSacl);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool ConvertStringSidToSidW(
-        [MarshalAs(UnmanagedType.LPWStr)] string StringSid,
+    public static partial bool ConvertStringSidToSidW(
+        string StringSid,
         out IntPtr pSid);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern IntPtr LocalFree(IntPtr hMem);
-
     // ==========================================
-    // DLL Imports: rstrtmgr.dll (Restart Manager)
+    // P/Invokes: rstrtmgr.dll (Restart Manager)
     // ==========================================
-    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
-    public static extern int RmStartSession(out uint pSessionHandle, uint dwSessionFlags, string strSessionKey);
+    [LibraryImport("rstrtmgr.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial int RmStartSession(out uint pSessionHandle, uint dwSessionFlags, string strSessionKey);
 
-    [DllImport("rstrtmgr.dll")]
-    public static extern int RmEndSession(uint pSessionHandle);
+    [LibraryImport("rstrtmgr.dll")]
+    public static partial int RmEndSession(uint pSessionHandle);
 
     [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
     public static extern int RmRegisterResources(
@@ -510,15 +670,16 @@ internal static class NativeMethods
     public const int WM_NCLBUTTONDOWN = 0xA1;
     public const int HT_CAPTION = 0x2;
 
-    [DllImport("user32.dll")]
-    public static extern bool ReleaseCapture();
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool ReleaseCapture();
 
-    [DllImport("user32.dll")]
-    public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+    [LibraryImport("user32.dll")]
+    public static partial IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
 
-    [DllImport("gdi32.dll")]
-    public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
+    [LibraryImport("gdi32.dll")]
+    public static partial IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
 
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [LibraryImport("dwmapi.dll")]
+    public static partial int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 }

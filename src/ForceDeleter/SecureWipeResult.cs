@@ -50,6 +50,10 @@ internal sealed class SecureWipeTracker
         _files[key] = ForceDeleteEngine.SecureShredFile(path, log);
     }
 
+    public bool WasOverwritten(string path) =>
+        _files.TryGetValue(SecurityManager.ToLongPath(path), out var entry) &&
+        entry.Status == SecureWipeFileStatus.Completed;
+
     public void SkipLink(string path) => _files[SecurityManager.ToLongPath(path)] =
         new SecureWipeFileResult(SecureWipeFileStatus.SkippedReparsePoint, "Link target was not overwritten.");
 

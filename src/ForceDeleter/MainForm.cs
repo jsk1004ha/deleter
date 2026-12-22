@@ -468,9 +468,17 @@ public partial class MainForm : Form
         {
             if (string.IsNullOrWhiteSpace(raw)) continue;
             string path;
-            try { path = Path.GetFullPath(raw.Trim('"', ' ')); }
+            try
+            {
+                string trimmed = raw.Trim('"');
+                if (!SecurityManager.NeedsLiteralExtendedPrefix(trimmed))
+                    trimmed = trimmed.Trim(' ');
+                path = SecurityManager.ResolveTargetPath(trimmed);
+            }
             catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
-            if (!File.Exists(path) && !Directory.Exists(path)) continue;
+            bool exists = File.Exists(path) || Directory.Exists(path) ||
+                NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(path)) != NativeMethods.INVALID_FILE_ATTRIBUTES;
+            if (!exists) continue;
             if (existingPaths is null
                 ? _items.Any(i => string.Equals(i.FullPath, path, StringComparison.OrdinalIgnoreCase))
                 : !existingPaths.Add(path)) continue;
@@ -625,7 +633,23 @@ public partial class MainForm : Form
     private async Task DeleteAsync()
     {
         if (_busy || _items.Count == 0) return;
-        if (_state.Settings.Confirm && MessageBox.Show(this, $"{_items.Count}개 항목을 영구 삭제할까요?\n휴지통으로 이동하지 않으며 되돌릴 수 없습니다.", "Confirm deletion", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        var criticalTargets = _items.Where(i => SecurityManager.IsCriticalSystemPath(i.FullPath)).ToArray();
+        if (criticalTargets.Length > 0)
+        {
+            string listed = string.Join("\n", criticalTargets.Take(5).Select(i => $"• {i.FullPath}"));
+            if (criticalTargets.Length > 5) listed += $"\n... 외 {criticalTargets.Length - 5}개";
+            if (MessageBox.Show(this,
+                    $"경고: 핵심 Windows 시스템 경로 또는 드라이브 루트가 포함되어 있습니다!\n\n{listed}\n\nTrustedInstaller 권한으로 삭제하면 Windows가 즉시 손상되어 부팅할 수 없게 됩니다.\n정말 계속하시겠습니까?",
+                    "Critical System Path Warning (1/2)",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Stop, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            if (MessageBox.Show(this,
+                    $"최종 확인: 위 핵심 시스템 경로({criticalTargets.Length}개)를 영구 삭제합니다.\n되돌릴 수 없습니다. 정말 실행할까요?",
+                    "Final Confirmation (2/2)",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+        }
+        else if (_state.Settings.Confirm && MessageBox.Show(this, $"{_items.Count}개 항목을 영구 삭제할까요?\n휴지통으로 이동하지 않으며 되돌릴 수 없습니다.", "Confirm deletion", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         _busy = true;
         _results.Clear();
         var targets = _items.ToArray();

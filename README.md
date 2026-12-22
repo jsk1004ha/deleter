@@ -183,4 +183,4 @@ ForceDeleter.exe --uninstall
 ---
 
 ## 📄 License
-MIT License
+Apache-2.0 License (see [LICENSE](LICENSE); bundled Tabler Icons in `src/ForceDeleter/Assets/Icons/` are MIT License)
