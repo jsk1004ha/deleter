@@ -129,60 +129,50 @@ public static class TargetPresetManager
         {
             foreach (string rawEntry in preset.Paths)
             {
-                if (string.IsNullOrWhiteSpace(rawEntry))
-                    continue;
-
-                string expanded = ExpandEntryPath(rawEntry, baseDirectory);
-                if (string.IsNullOrWhiteSpace(expanded))
-                    continue;
-
-                if (ContainsWildcardInLeaf(expanded, out string parentDir, out string pattern))
+                if (!string.IsNullOrWhiteSpace(rawEntry))
                 {
-                    bool matchedAny = false;
-                    if (Directory.Exists(parentDir))
+                    string expanded = ExpandEntryPath(rawEntry, baseDirectory, expandEnvVars: true);
+                    if (string.IsNullOrWhiteSpace(expanded))
+                        continue;
+
+                    if (ContainsWildcardInLeaf(expanded, out string parentDir, out string pattern))
                     {
-                        try
+                        bool matchedAny = TryEnumerateWildcardMatches(parentDir, pattern, seen, resolved);
+                        if (!matchedAny && rawEntry.Contains('%'))
                         {
-                            foreach (string match in Directory.EnumerateFileSystemEntries(parentDir, pattern))
+                            string literalExpanded = ExpandEntryPath(rawEntry, baseDirectory, expandEnvVars: false);
+                            if (!string.Equals(literalExpanded, expanded, StringComparison.Ordinal) &&
+                                ContainsWildcardInLeaf(literalExpanded, out string litParent, out string litPattern))
                             {
-                                string normalizedMatch = SecurityManager.ResolveTargetPath(match);
-                                if (seen.Add(normalizedMatch))
-                                    resolved.Add(normalizedMatch);
-                                matchedAny = true;
+                                matchedAny = TryEnumerateWildcardMatches(litParent, litPattern, seen, resolved);
                             }
                         }
-                        catch
+
+                        if (!matchedAny)
+                            missing.Add(rawEntry);
+                        continue;
+                    }
+
+                    if (TryResolveExistingCandidate(expanded, out string candidate))
+                    {
+                        if (seen.Add(candidate))
+                            resolved.Add(candidate);
+                        continue;
+                    }
+
+                    // Fallback: preserve literal filenames containing '%ENV%' substrings (e.g. "report_%OS%_100%.txt")
+                    if (rawEntry.Contains('%'))
+                    {
+                        string literalPath = ExpandEntryPath(rawEntry, baseDirectory, expandEnvVars: false);
+                        if (!string.Equals(literalPath, expanded, StringComparison.Ordinal) &&
+                            TryResolveExistingCandidate(literalPath, out string literalCandidate))
                         {
-                            // 권한/경로 오류 시 미매칭으로 기록
+                            if (seen.Add(literalCandidate))
+                                resolved.Add(literalCandidate);
+                            continue;
                         }
                     }
 
-                    if (!matchedAny)
-                        missing.Add(rawEntry);
-                    continue;
-                }
-
-                string candidate;
-                try
-                {
-                    candidate = SecurityManager.ResolveTargetPath(expanded);
-                }
-                catch
-                {
-                    missing.Add(rawEntry);
-                    continue;
-                }
-
-                bool exists = File.Exists(candidate) || Directory.Exists(candidate) ||
-                    NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(candidate)) != NativeMethods.INVALID_FILE_ATTRIBUTES;
-
-                if (exists)
-                {
-                    if (seen.Add(candidate))
-                        resolved.Add(candidate);
-                }
-                else
-                {
                     missing.Add(rawEntry);
                 }
             }
@@ -251,13 +241,65 @@ public static class TargetPresetManager
         File.Move(temporary, path, overwrite: true);
     }
 
-    internal static string ExpandEntryPath(string rawEntry, string? baseDirectory)
+    private static bool TryEnumerateWildcardMatches(
+        string parentDir,
+        string pattern,
+        HashSet<string> seen,
+        List<string> resolved)
     {
-        string trimmed = rawEntry.Trim('"');
-        if (!SecurityManager.NeedsLiteralExtendedPrefix(trimmed))
-            trimmed = trimmed.Trim();
+        bool matchedAny = false;
+        string longParent = SecurityManager.ToLongPath(parentDir);
+        if (NativeMethods.GetFileAttributesW(longParent) == NativeMethods.INVALID_FILE_ATTRIBUTES &&
+            !Directory.Exists(parentDir))
+        {
+            return false;
+        }
 
-        string expanded = Environment.ExpandEnvironmentVariables(trimmed);
+        try
+        {
+            foreach (string match in Directory.EnumerateFileSystemEntries(parentDir, pattern))
+            {
+                string normalizedMatch = SecurityManager.ResolveTargetPath(match);
+                if (seen.Add(normalizedMatch))
+                    resolved.Add(normalizedMatch);
+                matchedAny = true;
+            }
+        }
+        catch
+        {
+            // 권한/경로 오류 시 미매칭으로 기록
+        }
+
+        return matchedAny;
+    }
+
+    private static bool TryResolveExistingCandidate(string path, out string candidate)
+    {
+        candidate = string.Empty;
+        try
+        {
+            candidate = SecurityManager.ResolveTargetPath(path);
+        }
+        catch
+        {
+            return false;
+        }
+
+        return NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(candidate)) != NativeMethods.INVALID_FILE_ATTRIBUTES
+            || File.Exists(candidate)
+            || Directory.Exists(candidate);
+    }
+
+    internal static string ExpandEntryPath(string rawEntry, string? baseDirectory, bool expandEnvVars = true)
+    {
+        // Always strip surrounding quotes and leading whitespace; only strip trailing whitespace when not literal-significant.
+        string trimmed = rawEntry.TrimStart().Trim('"');
+        if (trimmed.Length > 0 && char.IsWhiteSpace(trimmed[0]))
+            trimmed = trimmed.TrimStart();
+        if (!SecurityManager.NeedsLiteralExtendedPrefix(trimmed))
+            trimmed = trimmed.TrimEnd();
+
+        string expanded = expandEnvVars ? Environment.ExpandEnvironmentVariables(trimmed) : trimmed;
         if (string.IsNullOrWhiteSpace(expanded))
             return string.Empty;
 

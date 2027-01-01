@@ -46,12 +46,13 @@ internal static class EngineTests
             CheckStorageParallelismAndHandleCache(root);
             CheckPosixRenameAsideAndRebootHelper(root);
             CheckJsonPresetParsingAndResolution(root);
+            ForceDeleter.Tests.InvariantPropertyTests.RunAll(root);
             if (!nonElevated)
             {
                 CheckOverwriteRetryAfterPermissionRecovery(root);
                 WithoutBackupPrivilege(() => CheckDirectoryFallbackAfterScanFailure(root));
             }
-            Console.WriteLine("PASS: case-distinct paths, link safety, special paths, ADS wipe, handle cache, POSIX rename, guardrails, overwrite outcomes, parallel aggregation, permission retries, directory fallback, and history reporting.");
+            Console.WriteLine("PASS: case-distinct paths, link safety, special paths, ADS wipe, handle cache, POSIX rename, guardrails, overwrite outcomes, parallel aggregation, permission retries, directory fallback, history reporting, and 9,800+ randomized mathematical invariant property & counterexample shrinking checks.");
             return 0;
         }
         catch (Exception error)

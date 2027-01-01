@@ -52,8 +52,20 @@ internal static partial class NativeMethods
     public const uint SYNCHRONIZE = 0x00100000;
     public const uint GENERIC_READ = 0x80000000;
     public const uint GENERIC_WRITE = 0x40000000;
+    public const uint FILE_LIST_DIRECTORY = 0x00000001;
     public const uint FILE_READ_ATTRIBUTES = 0x00000080;
+    public const uint FILE_WRITE_ATTRIBUTES = 0x00000100;
     public const uint GENERIC_ALL = 0x10000000;
+
+    public const uint FILE_DIRECTORY_FILE = 0x00000001;
+    public const uint FILE_WRITE_THROUGH = 0x00000002;
+    public const uint FILE_SEQUENTIAL_ONLY = 0x00000004;
+    public const uint FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020;
+    public const uint FILE_NON_DIRECTORY_FILE = 0x00000040;
+    public const uint FILE_OPEN_FOR_BACKUP_INTENT = 0x00004000;
+    public const uint FILE_OPEN_REPARSE_POINT = 0x00200000;
+    public const uint FILE_OPEN_NO_RECALL = 0x00400000;
+    public const uint OBJ_CASE_INSENSITIVE = 0x00000040;
 
     public const uint FILE_SHARE_READ = 0x00000001;
     public const uint FILE_SHARE_WRITE = 0x00000002;
@@ -141,10 +153,16 @@ internal static partial class NativeMethods
     // ==========================================
     // NtSetInformationFile & NT Status
     // ==========================================
+    public const uint FileFullDirectoryInformation = 2;
+    public const uint FileBasicInformation = 4;
     public const uint FileDispositionInformation = 13;
+    public const uint FileStreamInformation = 22;
     public const uint FileDispositionInformationEx = 64;
+    public const int FileFullDirInfoNameOffset = 68;
+    public const int FileStreamInfoNameOffset = 24;
     public const int FileDispositionInfoEx = 21;
     public const int FileRenameInfoEx = 22;
+    public const int GetFileExInfoStandard = 0;
     public const uint FILE_DISPOSITION_FLAG_DELETE = 0x1;
     public const uint FILE_DISPOSITION_FLAG_POSIX_SEMANTICS = 0x2;
     public const uint FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK = 0x4;
@@ -158,7 +176,12 @@ internal static partial class NativeMethods
     public const int SystemExtendedHandleInformation = 64;
     public const int ObjectNameInformation = 1;
     public const int STATUS_INFO_LENGTH_MISMATCH = unchecked((int)0xC0000004);
+    public const int STATUS_BUFFER_OVERFLOW = unchecked((int)0x80000005);
+    public const int STATUS_NO_MORE_FILES = unchecked((int)0x80000006);
+    public const int STATUS_NO_SUCH_FILE = unchecked((int)0xC000000F);
     public const int STATUS_SUCCESS = 0;
+    public const uint FLUSH_FLAGS_FILE_DATA_ONLY = 0x00000001;
+    public const uint FLUSH_FLAGS_NO_SYNC = 0x00000002;
 
     // ==========================================
     // Services & SCM
@@ -288,6 +311,50 @@ internal static partial class NativeMethods
         public ushort Length;
         public ushort MaximumLength;
         public IntPtr Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct UNICODE_STRING_RAW
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public char* Buffer;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct OBJECT_ATTRIBUTES
+    {
+        public int Length;
+        public IntPtr RootDirectory;
+        public UNICODE_STRING_RAW* ObjectName;
+        public uint Attributes;
+        public IntPtr SecurityDescriptor;
+        public IntPtr SecurityQualityOfService;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILE_BASIC_INFORMATION
+    {
+        public long CreationTime;
+        public long LastAccessTime;
+        public long LastWriteTime;
+        public long ChangeTime;
+        public uint FileAttributes;
+        public uint Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WIN32_FILE_ATTRIBUTE_DATA
+    {
+        public uint dwFileAttributes;
+        public uint ftCreationTimeLow;
+        public uint ftCreationTimeHigh;
+        public uint ftLastAccessTimeLow;
+        public uint ftLastAccessTimeHigh;
+        public uint ftLastWriteTimeLow;
+        public uint ftLastWriteTimeHigh;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -428,6 +495,10 @@ internal static partial class NativeMethods
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool FlushFileBuffers(IntPtr hFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool DuplicateHandle(
         IntPtr hSourceProcessHandle, IntPtr hSourceHandle,
         IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle,
@@ -453,6 +524,19 @@ internal static partial class NativeMethods
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     public static partial uint GetFileAttributesW(string lpFileName);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetFileAttributesExW(
+        string lpFileName,
+        int fInfoLevelId,
+        out WIN32_FILE_ATTRIBUTE_DATA lpFileInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    public static unsafe partial uint GetLongPathNameW(
+        string lpszShortPath,
+        char* lpszLongPath,
+        uint cchBuffer);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -528,6 +612,43 @@ internal static partial class NativeMethods
     // P/Invokes: ntdll.dll
     // ==========================================
     [LibraryImport("ntdll.dll")]
+    public static unsafe partial int NtOpenFile(
+        out IntPtr FileHandle,
+        uint DesiredAccess,
+        ref OBJECT_ATTRIBUTES ObjectAttributes,
+        out IO_STATUS_BLOCK IoStatusBlock,
+        uint ShareAccess,
+        uint OpenOptions);
+
+    [LibraryImport("ntdll.dll")]
+    public static unsafe partial int NtQueryDirectoryFile(
+        IntPtr FileHandle,
+        IntPtr Event,
+        IntPtr ApcRoutine,
+        IntPtr ApcContext,
+        out IO_STATUS_BLOCK IoStatusBlock,
+        void* FileInformation,
+        uint Length,
+        uint FileInformationClass,
+        [MarshalAs(UnmanagedType.U1)] bool ReturnSingleEntry,
+        IntPtr FileName,
+        [MarshalAs(UnmanagedType.U1)] bool RestartScan);
+
+    [LibraryImport("ntdll.dll")]
+    public static unsafe partial int NtQueryInformationFile(
+        IntPtr FileHandle,
+        out IO_STATUS_BLOCK IoStatusBlock,
+        void* FileInformation,
+        uint Length,
+        uint FileInformationClass);
+
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtSetInformationFile(
+        IntPtr FileHandle, ref IO_STATUS_BLOCK IoStatusBlock,
+        ref FILE_BASIC_INFORMATION FileInformation,
+        uint Length, uint FileInformationClass);
+
+    [LibraryImport("ntdll.dll")]
     public static partial int NtSetInformationFile(
         IntPtr FileHandle, ref IO_STATUS_BLOCK IoStatusBlock,
         ref FILE_DISPOSITION_INFORMATION FileInformation,
@@ -538,6 +659,17 @@ internal static partial class NativeMethods
         IntPtr FileHandle, ref IO_STATUS_BLOCK IoStatusBlock,
         ref FILE_DISPOSITION_INFORMATION_EX FileInformation,
         uint Length, uint FileInformationClass);
+
+    [LibraryImport("ntdll.dll")]
+    public static partial int NtFlushBuffersFileEx(
+        IntPtr FileHandle,
+        uint Flags,
+        IntPtr Parameters,
+        uint ParametersSize,
+        out IO_STATUS_BLOCK IoStatusBlock);
+
+    [LibraryImport("ntdll.dll")]
+    public static partial uint RtlNtStatusToDosError(int Status);
 
     [LibraryImport("ntdll.dll")]
     public static partial int NtQuerySystemInformation(

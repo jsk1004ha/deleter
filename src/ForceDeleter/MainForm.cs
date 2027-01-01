@@ -481,8 +481,10 @@ public partial class MainForm : Form
                 path = SecurityManager.ResolveTargetPath(trimmed);
             }
             catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { continue; }
-            bool exists = File.Exists(path) || Directory.Exists(path) ||
-                NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(path)) != NativeMethods.INVALID_FILE_ATTRIBUTES;
+            string longPath = SecurityManager.ToLongPath(path);
+            bool exists = NativeMethods.GetFileAttributesW(longPath) != NativeMethods.INVALID_FILE_ATTRIBUTES
+                || File.Exists(path)
+                || Directory.Exists(path);
             if (!exists) continue;
             if (existingPaths is null
                 ? _items.Any(i => string.Equals(i.FullPath, path, StringComparison.OrdinalIgnoreCase))
@@ -696,7 +698,10 @@ public partial class MainForm : Form
             _ring.StatusText = _results.All(r => r.IsSuccessful) ? "Completed" : "With warnings";
             // Let the displayed arc settle after real work; never inflate backend progress.
             await Task.Delay(350);
-            _items.RemoveAll(i => !File.Exists(i.FullPath) && !Directory.Exists(i.FullPath));
+            _items.RemoveAll(i =>
+                NativeMethods.GetFileAttributesW(SecurityManager.ToLongPath(i.FullPath)) == NativeMethods.INVALID_FILE_ATTRIBUTES &&
+                !File.Exists(i.FullPath) &&
+                !Directory.Exists(i.FullPath));
             SaveState();
         }
         finally
@@ -1185,11 +1190,7 @@ public partial class MainForm : Form
         control.Invalidate();
     }
 
-    internal static string HistoryCsv(IEnumerable<HistoryRecord> history)
-    {
-        static string Quote(string value) => "\"" + value.Replace("\"", "\"\"") + "\"";
-        return "Timestamp,Name,Path,Status,Bytes,Details\r\n" + string.Join("\r\n", history.Select(h => string.Join(",", Quote(h.Timestamp.ToString("O")), Quote(h.Name), Quote(h.FullPath), Quote(h.StatusText), h.TotalSizeBytes.ToString(CultureInfo.InvariantCulture), Quote(h.Details))));
-    }
+    internal static string HistoryCsv(IEnumerable<HistoryRecord> history) => HistoryRecord.ToCsv(history);
 
     private void ExportHistory()
     {
@@ -1199,11 +1200,5 @@ public partial class MainForm : Form
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { MessageBox.Show(this, e.Message, "Export failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
-    internal static string FormatSize(long bytes)
-    {
-        double value = Math.Max(0, bytes);
-        int unit = 0;
-        while (value >= 1024 && unit < SizeUnits.Length - 1) { value /= 1024; unit++; }
-        return $"{value:0.#} {SizeUnits[unit]}";
-    }
+    internal static string FormatSize(long bytes) => HistoryRecord.FormatSize(bytes);
 }

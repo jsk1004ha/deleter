@@ -58,9 +58,14 @@ public sealed class DeleteResult
 public static class ForceDeleteEngine
 {
     private const int ParallelThreshold = 32;
+    private const int DirectoryQueryBufferSize = 64 * 1024;
+    private const int FileWorkChunkSize = 32;
     private const int SmallWipeBufferSize = 64 * 1024;    // 64 KB
     private const int MediumWipeBufferSize = 256 * 1024;  // 256 KB
     private const int LargeWipeBufferSize = 1024 * 1024;  // 1 MB
+
+    private static readonly byte[] SharedZeroBuffer = new byte[LargeWipeBufferSize];
+    private static long _tempNameCounter = Environment.TickCount64 << 16;
 
     private static readonly int SsdMaxParallelism = Math.Clamp(Environment.ProcessorCount * 2, 4, 32);
     private static readonly int HddMaxParallelism = Math.Clamp(Environment.ProcessorCount / 2, 2, 4);
@@ -236,10 +241,10 @@ public static class ForceDeleteEngine
                 string? parentDir = Path.GetDirectoryName(fullPath.TrimEnd('\\', '/'));
                 if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
                 {
-                    string detachedPath = Path.Combine(parentDir, $".__force_del_{Guid.NewGuid():N}");
+                    string detachedPath = Path.Combine(parentDir, $".__force_del_{NextFastToken()}");
                     string normPath = SecurityManager.ToLongPath(fullPath);
                     string normDetach = SecurityManager.ToLongPath(detachedPath);
-                    if (NativeMethods.MoveFileExW(normPath, normDetach, NativeMethods.MOVEFILE_WRITE_THROUGH))
+                    if (NativeMethods.MoveFileExW(normPath, normDetach, 0))
                     {
                         wipe?.Renamed(workingPath, detachedPath);
                         workingPath = detachedPath;
@@ -253,10 +258,11 @@ public static class ForceDeleteEngine
             }
         }
 
-        // rmbrr + ParallelDelete 기반 초고속 Two-Phase(파일 병렬 언링크 -> 역순 디렉터리 언링크) 삭제
+        int treeDeletedFiles = 0;
+        int treeDeletedDirs = 0;
         try
         {
-            FastDeleteDirectoryTree(workingPath, killLockingProcesses, wipe, log);
+            (treeDeletedFiles, treeDeletedDirs) = FastDeleteDirectoryTree(workingPath, killLockingProcesses, wipe, log);
         }
         catch (Exception ex)
         {
@@ -273,13 +279,17 @@ public static class ForceDeleteEngine
                 return AttributeReadFailure(workingPath, postError);
             log?.Invoke("[✓] Directory completely wiped.");
             result.Status = DeleteResultStatus.Success;
+            result.DeletedFiles = treeDeletedFiles;
+            result.DeletedDirectories = Math.Max(1, treeDeletedDirs);
             result.Message = "Directory tree deleted at high speed.";
             result.Tier = 1;
             return result;
         }
 
-        // 잔여 파일이 남아있는 경우 다단계 에스컬레이션 실행
-        return ForceDeleteSingleTarget(workingPath, isDirectory: true, killLockingProcesses, wipe, log);
+        DeleteResult escalated = ForceDeleteSingleTarget(workingPath, isDirectory: true, killLockingProcesses, wipe, log);
+        escalated.DeletedFiles += treeDeletedFiles;
+        escalated.DeletedDirectories += treeDeletedDirs;
+        return escalated;
     }
 
     private static DeleteResult DeleteSingleFile(
@@ -331,14 +341,52 @@ public static class ForceDeleteEngine
         return ForceDeleteSingleTarget(filePath, isDirectory: false, killLockingProcesses, wipe, log);
     }
 
+    private sealed class DirWorkNode
+    {
+        public required string LongPath;
+        public DirWorkNode? Parent;
+        public uint Attributes;
+        public int PendingCount = 1;
+
+        public string DisplayPath => LongPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)
+            ? @"\\" + LongPath[8..]
+            : LongPath.StartsWith(@"\\?\", StringComparison.Ordinal)
+                ? LongPath[4..]
+                : LongPath;
+    }
+
+    private readonly record struct FileEntryWork(string LongPath, uint Attributes)
+    {
+        public string DisplayPath => LongPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)
+            ? @"\\" + LongPath[8..]
+            : LongPath.StartsWith(@"\\?\", StringComparison.Ordinal)
+                ? LongPath[4..]
+                : LongPath;
+    }
+
+    private sealed class FileChunkWork
+    {
+        public required DirWorkNode Owner;
+        public required List<FileEntryWork> Files;
+    }
+
+    private static string NextFastToken()
+    {
+        ulong val = unchecked((ulong)Interlocked.Increment(ref _tempNameCounter));
+        // SplitMix64 bijection for collision-free hex token without BCrypt syscall overhead
+        val ^= val >> 30;
+        val *= 0xBF58476D1CE4E5B9UL;
+        val ^= val >> 27;
+        val *= 0x94D049BB133111EBUL;
+        val ^= val >> 31;
+        return val.ToString("x16");
+    }
+
     /// <summary>
-    /// rmbrr &amp; ParallelDelete 아키텍처:
-    /// 1단계) 고속 BFS 탐색으로 모든 하위 파일과 디렉터리를 일괄 수집
-    /// 2단계) 모든 파일을 스토리지 유형별 최적 병렬도로 고속 언링크 (POSIX + Ignore ReadOnly)
-    /// 3단계) 수집된 디렉터리 목록을 역순(Bottom-Up: 가장 깊은 자식 -> 부모)으로 언링크
-    ///       -> 모든 부모는 자식이 이미 삭제된 빈 폴더 상태이므로 ERROR_DIR_NOT_EMPTY(145)가 절대 발생하지 않음!
+    /// 병렬 NtQueryDirectoryFile 탐색 + 부모 핸들 상대 NtOpenFile POSIX 언링크 + 원자적 참조 카운트 기반 Bottom-Up 디렉터리 제거.
+    /// 모든 하위 항목과 자식 폴더가 완전히 비워진 시점(PendingCount == 0)에만 부모 폴더 제거가 실행됩니다.
     /// </summary>
-    private static void FastDeleteDirectoryTree(
+    private static (int DeletedFiles, int DeletedDirectories) FastDeleteDirectoryTree(
         string rootDirPath,
         bool killLocks,
         SecureWipeTracker? wipe,
@@ -351,220 +399,582 @@ public static class ForceDeleteEngine
             int error = Marshal.GetLastWin32Error();
             if (!IsMissingError(error))
                 wipe?.ScanFailed(rootDirPath, $"Cannot inspect directory (Win32 {error}: {new Win32Exception(error).Message}).");
-            return;
+            return (0, 0);
         }
 
         if ((rootAttrs & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         {
             wipe?.SkipLink(rootDirPath);
-            UnlinkReparseDirectory(longRoot, log);
-            return;
+            bool unlinked = UnlinkReparseDirectory(longRoot, log);
+            return (0, unlinked ? 1 : 0);
         }
 
-        var allFiles = new List<string>(256);
-        var allDirs = new List<string>(64);
-        var dirQueue = new Queue<string>(64);
-        dirQueue.Enqueue(rootDirPath);
+        string trimmedLongRoot = longRoot.Length > 7 ? longRoot.TrimEnd('\\') : longRoot;
 
-        // 1단계: 고속 BFS 디렉터리 크롤링
-        while (dirQueue.Count > 0)
+        var rootNode = new DirWorkNode
         {
-            string currentDir = dirQueue.Dequeue();
-            string longCurrent = SecurityManager.ToLongPath(currentDir);
-            SecurityManager.ClearAttributes(longCurrent);
+            LongPath = trimmedLongRoot,
+            Parent = null,
+            Attributes = rootAttrs,
+            PendingCount = 1
+        };
 
-            string searchPattern = longCurrent.EndsWith('\\') ? longCurrent + "*" : longCurrent + "\\*";
+        var dirQueue = new ConcurrentQueue<DirWorkNode>();
+        var fileChunkQueue = new ConcurrentQueue<FileChunkWork>();
+        dirQueue.Enqueue(rootNode);
 
-            IntPtr hFind = NativeMethods.FindFirstFileExW(
-                searchPattern,
-                NativeMethods.FindExInfoBasic,
-                out NativeMethods.WIN32_FIND_DATA findData,
-                NativeMethods.FindExSearchNameMatch,
-                IntPtr.Zero,
-                NativeMethods.FIND_FIRST_EX_LARGE_FETCH);
+        int activeWork = 1;
+        int totalDeletedFiles = 0;
+        int totalDeletedDirs = 0;
+        int flushedNonEmptyWipes = 0;
+        int maxWorkers = Math.Clamp(GetOptimalParallelism(rootDirPath), 2, 32);
+        using var doneEvent = new ManualResetEventSlim(false);
 
-            if (hFind == NativeMethods.INVALID_HANDLE_VALUE || hFind == IntPtr.Zero)
-            {
-                int error = Marshal.GetLastWin32Error();
-                if (!IsMissingError(error))
-                    wipe?.ScanFailed(currentDir, $"Cannot enumerate directory (Win32 {error}: {new Win32Exception(error).Message}).");
-                else if (error == NativeMethods.ERROR_FILE_NOT_FOUND)
-                    wipe?.ScanCompleted(currentDir); // The wildcard found no entries.
-                continue;
-            }
-
+        void WorkerLoop()
+        {
+            byte[] queryBuffer = ArrayPool<byte>.Shared.Rent(DirectoryQueryBufferSize);
+            int localFiles = 0;
+            int localDirs = 0;
+            int localNonEmptyWipes = 0;
             try
             {
-                do
+                while (true)
                 {
-                    string name = findData.cFileName;
-                    if (name == "." || name == "..")
+                    if (fileChunkQueue.TryDequeue(out FileChunkWork? chunk))
+                    {
+                        List<FileEntryWork> list = chunk.Files;
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            FileEntryWork item = list[i];
+                            if (ProcessQueuedFile(item, killLocks, wipe, log, batchNoSyncFlush: true, out bool wroteData))
+                            {
+                                localFiles++;
+                                if (wroteData) localNonEmptyWipes++;
+                            }
+                        }
+
+                        CompleteDirNode(chunk.Owner, killLocks, log, ref localDirs);
+                        if (Interlocked.Decrement(ref activeWork) == 0)
+                        {
+                            doneEvent.Set();
+                            break;
+                        }
                         continue;
-
-                    string childFullPath = Path.Combine(currentDir, name);
-                    bool isSubDir = (findData.dwFileAttributes & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    bool isReparse = (findData.dwFileAttributes & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-
-                    if (isSubDir)
-                    {
-                        if (isReparse)
-                        {
-                            wipe?.SkipLink(childFullPath);
-                            // 하위 폴더가 심볼릭 링크/정션이면 내부 탐색 없이 즉시 언링크
-                            string longChild = SecurityManager.ToLongPath(childFullPath);
-                            UnlinkReparseDirectory(longChild, log);
-                        }
-                        else
-                        {
-                            allDirs.Add(childFullPath);
-                            dirQueue.Enqueue(childFullPath);
-                        }
                     }
-                    else
+
+                    if (dirQueue.TryDequeue(out DirWorkNode? dirNode))
                     {
-                        allFiles.Add(childFullPath);
+                        ProcessDirectoryNodeNt(
+                            dirNode,
+                            queryBuffer,
+                            dirQueue,
+                            fileChunkQueue,
+                            ref activeWork,
+                            maxWorkers,
+                            killLocks,
+                            wipe,
+                            log,
+                            ref localFiles,
+                            ref localDirs);
+
+                        CompleteDirNode(dirNode, killLocks, log, ref localDirs);
+                        if (Interlocked.Decrement(ref activeWork) == 0)
+                        {
+                            doneEvent.Set();
+                            break;
+                        }
+                        continue;
                     }
+
+                    if (Volatile.Read(ref activeWork) == 0)
+                        break;
+
+                    Thread.SpinWait(24);
+                    if (dirQueue.IsEmpty && fileChunkQueue.IsEmpty && Volatile.Read(ref activeWork) > 0)
+                        Thread.Yield();
                 }
-                while (NativeMethods.FindNextFileW(hFind, out findData));
-                int error = Marshal.GetLastWin32Error();
-                if (error == NativeMethods.ERROR_NO_MORE_FILES)
-                    wipe?.ScanCompleted(currentDir);
-                else
-                    wipe?.ScanFailed(currentDir, $"Directory enumeration was interrupted (Win32 {error}: {new Win32Exception(error).Message}).");
             }
             finally
             {
-                NativeMethods.FindClose(hFind);
+                ArrayPool<byte>.Shared.Return(queryBuffer);
+                if (localFiles != 0)
+                    Interlocked.Add(ref totalDeletedFiles, localFiles);
+                if (localDirs != 0)
+                    Interlocked.Add(ref totalDeletedDirs, localDirs);
+                if (localNonEmptyWipes != 0)
+                    Interlocked.Add(ref flushedNonEmptyWipes, localNonEmptyWipes);
             }
         }
 
-        // 2단계: Phase 1 — 스토리지 유형별 최적 병렬 파일 삭제 (rmbrr worker 모델)
-        if (allFiles.Count > 0)
+        var workerTasks = new Task[maxWorkers - 1];
+        for (int i = 0; i < workerTasks.Length; i++)
+            workerTasks[i] = Task.Run(WorkerLoop);
+
+        WorkerLoop();
+        doneEvent.Wait();
+        Task.WaitAll(workerTasks);
+
+        // Group-commit durability barrier: flush volume/parent journal & storage write cache once for the entire tree
+        if (wipe != null && Volatile.Read(ref flushedNonEmptyWipes) > 0)
         {
-            if (allFiles.Count < ParallelThreshold)
+            FlushParentDirectoryBarrier(trimmedLongRoot);
+        }
+
+        return (Volatile.Read(ref totalDeletedFiles), Volatile.Read(ref totalDeletedDirs));
+    }
+
+    private static void FlushParentDirectoryBarrier(string trimmedLongRoot)
+    {
+        int lastSep = trimmedLongRoot.LastIndexOf('\\');
+        if (lastSep <= 3)
+            return;
+
+        string parentLong = trimmedLongRoot[..lastSep];
+        if (parentLong.EndsWith(':'))
+            parentLong += "\\";
+
+        IntPtr hParent = NativeMethods.CreateFileW(
+            parentLong,
+            NativeMethods.GENERIC_WRITE,
+            NativeMethods.FILE_SHARE_ALL,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero);
+
+        if (hParent != IntPtr.Zero && hParent != NativeMethods.INVALID_HANDLE_VALUE)
+        {
+            try
             {
-                for (int i = 0; i < allFiles.Count; i++)
+                _ = NativeMethods.FlushFileBuffers(hParent);
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(hParent);
+            }
+        }
+    }
+
+    private static unsafe void ProcessDirectoryNodeNt(
+        DirWorkNode node,
+        byte[] buffer,
+        ConcurrentQueue<DirWorkNode> dirQueue,
+        ConcurrentQueue<FileChunkWork> fileChunkQueue,
+        ref int activeWork,
+        int maxWorkers,
+        bool killLocks,
+        SecureWipeTracker? wipe,
+        Action<string>? log,
+        ref int localFiles,
+        ref int localDirs)
+    {
+        IntPtr hDir = NativeMethods.CreateFileW(
+            node.LongPath,
+            NativeMethods.FILE_LIST_DIRECTORY | NativeMethods.SYNCHRONIZE,
+            NativeMethods.FILE_SHARE_ALL,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_BACKUP_SEMANTICS | NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (hDir == IntPtr.Zero || hDir == NativeMethods.INVALID_HANDLE_VALUE)
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (!IsMissingError(error))
+                wipe?.ScanFailed(node.DisplayPath, $"Cannot enumerate directory (Win32 {error}: {new Win32Exception(error).Message}).");
+            return;
+        }
+
+        List<FileEntryWork>? pendingChunk = null;
+        int inlineUnlinkedInDir = 0;
+
+        try
+        {
+            bool restart = true;
+            int lastStatus = NativeMethods.STATUS_SUCCESS;
+
+            fixed (byte* pBuf = buffer)
+            {
+                while (true)
                 {
-                    FastDeleteFile(allFiles[i], killLocks, wipe, log);
+                    lastStatus = NativeMethods.NtQueryDirectoryFile(
+                        hDir,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        out _,
+                        pBuf,
+                        (uint)buffer.Length,
+                        NativeMethods.FileFullDirectoryInformation,
+                        ReturnSingleEntry: false,
+                        IntPtr.Zero,
+                        RestartScan: restart);
+
+                    restart = false;
+                    if (lastStatus != NativeMethods.STATUS_SUCCESS)
+                        break;
+
+                    byte* entry = pBuf;
+                    while (true)
+                    {
+                        uint nextOffset = *(uint*)entry;
+                        uint attrs = *(uint*)(entry + 56);
+                        uint nameByteLen = *(uint*)(entry + 60);
+                        char* namePtr = (char*)(entry + NativeMethods.FileFullDirInfoNameOffset);
+                        int charLen = (int)(nameByteLen >> 1);
+
+                        bool isDot = (charLen == 1 && namePtr[0] == '.') ||
+                                     (charLen == 2 && namePtr[0] == '.' && namePtr[1] == '.');
+
+                        if (!isDot && charLen > 0)
+                        {
+                            bool isSubDir = (attrs & NativeMethods.FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            bool isReparse = (attrs & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+                            if (isSubDir)
+                            {
+                                string childLong = TargetItem.ConcatLongChild(node.LongPath, namePtr, charLen);
+                                if (isReparse)
+                                {
+                                    if (wipe != null)
+                                    {
+                                        wipe.SkipLinkLongKey(childLong);
+                                    }
+                                    if (UnlinkReparseDirectory(childLong, log))
+                                        localDirs++;
+                                }
+                                else
+                                {
+                                    var childNode = new DirWorkNode
+                                    {
+                                        LongPath = childLong,
+                                        Parent = node,
+                                        Attributes = attrs,
+                                        PendingCount = 1
+                                    };
+                                    Interlocked.Increment(ref node.PendingCount);
+                                    Interlocked.Increment(ref activeWork);
+                                    dirQueue.Enqueue(childNode);
+                                }
+                            }
+                            else if (wipe == null &&
+                                     (inlineUnlinkedInDir < 64 || Volatile.Read(ref activeWork) >= maxWorkers))
+                            {
+                                if (TryRelativeNtUnlinkFile(hDir, namePtr, (ushort)nameByteLen, attrs))
+                                {
+                                    inlineUnlinkedInDir++;
+                                    localFiles++;
+                                }
+                                else
+                                {
+                                    string childLong = TargetItem.ConcatLongChild(node.LongPath, namePtr, charLen);
+                                    EnqueueFileForWorker(node, ref pendingChunk, fileChunkQueue, ref activeWork,
+                                        new FileEntryWork(childLong, attrs));
+                                }
+                            }
+                            else
+                            {
+                                string childLong = TargetItem.ConcatLongChild(node.LongPath, namePtr, charLen);
+                                EnqueueFileForWorker(node, ref pendingChunk, fileChunkQueue, ref activeWork,
+                                    new FileEntryWork(childLong, attrs));
+                            }
+                        }
+
+                        if (nextOffset == 0)
+                            break;
+                        entry += nextOffset;
+                    }
                 }
             }
-            else
+
+            if (lastStatus is NativeMethods.STATUS_NO_MORE_FILES or NativeMethods.STATUS_NO_SUCH_FILE)
             {
-                Parallel.ForEach(allFiles, GetParallelOptionsForPath(rootDirPath), file =>
-                {
-                    FastDeleteFile(file, killLocks, wipe, log);
-                });
+                wipe?.ScanCompleted(node.DisplayPath);
+            }
+            else if (lastStatus != NativeMethods.STATUS_SUCCESS)
+            {
+                int win32Err = (int)NativeMethods.RtlNtStatusToDosError(lastStatus);
+                wipe?.ScanFailed(node.DisplayPath, $"Directory enumeration was interrupted (Win32 {win32Err}: {new Win32Exception(win32Err).Message}).");
             }
         }
-
-        // 3단계: Phase 2 — 역순(Bottom-Up) 디렉터리 언링크 (ParallelDelete & rmbrr 모델)
-        for (int i = allDirs.Count - 1; i >= 0; i--)
+        finally
         {
-            string dir = allDirs[i];
-            string longDir = SecurityManager.ToLongPath(dir);
-
-            if (NativeMethods.RemoveDirectoryW(longDir))
-                continue;
-
-            SecurityManager.ClearAttributes(longDir);
-            if (NativeMethods.RemoveDirectoryW(longDir))
-                continue;
-
-            // rmx 스타일 짧은 백오프 재시도
-            bool removed = false;
-            for (int retry = 0; retry < 2; retry++)
-            {
-                Thread.Sleep(retry == 0 ? 5 : 15);
-                if (NativeMethods.RemoveDirectoryW(longDir) || LowLevelNtDelete(longDir, null))
-                {
-                    removed = true;
-                    break;
-                }
-            }
-            if (removed)
-                continue;
-
-            // 잠금 및 권한 에스컬레이션
-            SecurityManager.TakeOwnershipAndGrantFullControl(longDir);
-            if (NativeMethods.RemoveDirectoryW(longDir))
-                continue;
-
-            if (killLocks)
-            {
-                ProcessUnlocker.UnlockPath(dir, killProcesses: true, log);
-                if (NativeMethods.RemoveDirectoryW(longDir))
-                    continue;
-            }
-
-            if (LowLevelNtDelete(longDir, log))
-                continue;
-
-            ScheduleDeleteOnReboot(longDir);
+            NativeMethods.CloseHandle(hDir);
         }
 
-        // 4단계: 루트 디렉터리 컨테이너 최종 제거
-        if (NativeMethods.RemoveDirectoryW(longRoot))
-            return;
+        if (pendingChunk is { Count: > 0 })
+        {
+            Interlocked.Increment(ref node.PendingCount);
+            Interlocked.Increment(ref activeWork);
+            fileChunkQueue.Enqueue(new FileChunkWork { Owner = node, Files = pendingChunk });
+        }
+    }
 
-        SecurityManager.ClearAttributes(longRoot);
-        if (NativeMethods.RemoveDirectoryW(longRoot))
-            return;
+    private static void EnqueueFileForWorker(
+        DirWorkNode owner,
+        ref List<FileEntryWork>? pendingChunk,
+        ConcurrentQueue<FileChunkWork> fileChunkQueue,
+        ref int activeWork,
+        FileEntryWork entry)
+    {
+        pendingChunk ??= new List<FileEntryWork>(FileWorkChunkSize);
+        pendingChunk.Add(entry);
+        if (pendingChunk.Count >= FileWorkChunkSize)
+        {
+            Interlocked.Increment(ref owner.PendingCount);
+            Interlocked.Increment(ref activeWork);
+            fileChunkQueue.Enqueue(new FileChunkWork { Owner = owner, Files = pendingChunk });
+            pendingChunk = null;
+        }
+    }
 
-        SecurityManager.TakeOwnershipAndGrantFullControl(longRoot);
-        if (NativeMethods.RemoveDirectoryW(longRoot))
-            return;
+    private static unsafe bool TryRelativeNtUnlinkFile(
+        IntPtr hParentDir,
+        char* fileNamePtr,
+        ushort fileNameByteLen,
+        uint fileAttributes)
+    {
+        var ustr = new NativeMethods.UNICODE_STRING_RAW
+        {
+            Length = fileNameByteLen,
+            MaximumLength = fileNameByteLen,
+            Buffer = fileNamePtr
+        };
+
+        var oa = new NativeMethods.OBJECT_ATTRIBUTES
+        {
+            Length = sizeof(NativeMethods.OBJECT_ATTRIBUTES),
+            RootDirectory = hParentDir,
+            ObjectName = &ustr,
+            Attributes = 0,
+            SecurityDescriptor = IntPtr.Zero,
+            SecurityQualityOfService = IntPtr.Zero
+        };
+
+        bool isReadOnly = (fileAttributes & NativeMethods.FILE_ATTRIBUTE_READONLY) != 0;
+        int openStatus = NativeMethods.NtOpenFile(
+            out IntPtr hFile,
+            NativeMethods.DELETE,
+            ref oa,
+            out NativeMethods.IO_STATUS_BLOCK ioStatus,
+            NativeMethods.FILE_SHARE_ALL,
+            NativeMethods.FILE_NON_DIRECTORY_FILE | NativeMethods.FILE_OPEN_REPARSE_POINT |
+                NativeMethods.FILE_OPEN_FOR_BACKUP_INTENT);
+
+        // Some volumes reject NtOpenFile(DELETE) on ReadOnly entries with STATUS_CANNOT_DELETE before
+        // FileDispositionInformationEx(IGNORE_READONLY) can run; clear attributes relative to hParentDir first.
+        if ((openStatus != NativeMethods.STATUS_SUCCESS || hFile == IntPtr.Zero) && isReadOnly)
+        {
+            if (NativeMethods.NtOpenFile(
+                    out IntPtr hAttr,
+                    NativeMethods.FILE_WRITE_ATTRIBUTES,
+                    ref oa,
+                    out ioStatus,
+                    NativeMethods.FILE_SHARE_ALL,
+                    NativeMethods.FILE_NON_DIRECTORY_FILE | NativeMethods.FILE_OPEN_REPARSE_POINT |
+                        NativeMethods.FILE_OPEN_FOR_BACKUP_INTENT) == NativeMethods.STATUS_SUCCESS &&
+                hAttr != IntPtr.Zero)
+            {
+                var clearBasic = new NativeMethods.FILE_BASIC_INFORMATION
+                {
+                    FileAttributes = NativeMethods.FILE_ATTRIBUTE_NORMAL
+                };
+                _ = NativeMethods.NtSetInformationFile(
+                    hAttr,
+                    ref ioStatus,
+                    ref clearBasic,
+                    (uint)sizeof(NativeMethods.FILE_BASIC_INFORMATION),
+                    NativeMethods.FileBasicInformation);
+                NativeMethods.CloseHandle(hAttr);
+            }
+
+            openStatus = NativeMethods.NtOpenFile(
+                out hFile,
+                NativeMethods.DELETE,
+                ref oa,
+                out ioStatus,
+                NativeMethods.FILE_SHARE_ALL,
+                NativeMethods.FILE_NON_DIRECTORY_FILE | NativeMethods.FILE_OPEN_REPARSE_POINT |
+                    NativeMethods.FILE_OPEN_FOR_BACKUP_INTENT);
+        }
+
+        if (openStatus != NativeMethods.STATUS_SUCCESS || hFile == IntPtr.Zero)
+            return false;
+
+        try
+        {
+            var dispEx = new NativeMethods.FILE_DISPOSITION_INFORMATION_EX
+            {
+                Flags = NativeMethods.FILE_DISPOSITION_FLAG_DELETE
+                      | NativeMethods.FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                      | NativeMethods.FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+            };
+
+            if (NativeMethods.NtSetInformationFile(
+                    hFile,
+                    ref ioStatus,
+                    ref dispEx,
+                    (uint)sizeof(NativeMethods.FILE_DISPOSITION_INFORMATION_EX),
+                    NativeMethods.FileDispositionInformationEx) == NativeMethods.STATUS_SUCCESS)
+            {
+                return true;
+            }
+
+            if (isReadOnly)
+            {
+                var basic = new NativeMethods.FILE_BASIC_INFORMATION
+                {
+                    FileAttributes = NativeMethods.FILE_ATTRIBUTE_NORMAL
+                };
+                _ = NativeMethods.NtSetInformationFile(
+                    hFile,
+                    ref ioStatus,
+                    ref basic,
+                    (uint)sizeof(NativeMethods.FILE_BASIC_INFORMATION),
+                    NativeMethods.FileBasicInformation);
+            }
+
+            var disp = new NativeMethods.FILE_DISPOSITION_INFORMATION { DeleteFile = 1 };
+            return NativeMethods.NtSetInformationFile(
+                hFile,
+                ref ioStatus,
+                ref disp,
+                (uint)sizeof(NativeMethods.FILE_DISPOSITION_INFORMATION),
+                NativeMethods.FileDispositionInformation) == NativeMethods.STATUS_SUCCESS;
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(hFile);
+        }
+    }
+
+    private static bool ProcessQueuedFile(
+        FileEntryWork entry,
+        bool killLocks,
+        SecureWipeTracker? wipe,
+        Action<string>? log,
+        bool batchNoSyncFlush,
+        out bool wroteNonEmptyData)
+    {
+        wroteNonEmptyData = false;
+        if (wipe != null)
+        {
+            if (TrySingleHandleOverwriteAndUnlink(entry, wipe, log, batchNoSyncFlush, out wroteNonEmptyData))
+                return true;
+        }
+        else
+        {
+            SecurityManager.ClearAttributesIfNeeded(entry.LongPath, entry.Attributes);
+            if (NativeMethods.DeleteFileW(entry.LongPath) || LowLevelNtDelete(entry.LongPath, null))
+                return true;
+        }
+
+        return FastDeleteFile(entry.DisplayPath, entry.LongPath, entry.Attributes, killLocks, wipe, log);
+    }
+
+    private static void CompleteDirNode(
+        DirWorkNode? node,
+        bool killLocks,
+        Action<string>? log,
+        ref int localDirs)
+    {
+        while (node != null && Interlocked.Decrement(ref node.PendingCount) == 0)
+        {
+            if (RemoveEmptyDirectoryNode(node, killLocks, log))
+                localDirs++;
+            node = node.Parent;
+        }
+    }
+
+    private static bool RemoveEmptyDirectoryNode(DirWorkNode node, bool killLocks, Action<string>? log)
+    {
+        string longDir = node.LongPath;
+        SecurityManager.ClearAttributesIfNeeded(longDir, node.Attributes);
+
+        if (NativeMethods.RemoveDirectoryW(longDir))
+            return true;
+
+        SecurityManager.ClearAttributes(longDir);
+        if (NativeMethods.RemoveDirectoryW(longDir))
+            return true;
+
+        for (int retry = 0; retry < 2; retry++)
+        {
+            Thread.Sleep(retry == 0 ? 5 : 15);
+            if (NativeMethods.RemoveDirectoryW(longDir) || LowLevelNtDelete(longDir, null))
+                return true;
+        }
+
+        SecurityManager.TakeOwnershipAndGrantFullControl(longDir);
+        if (NativeMethods.RemoveDirectoryW(longDir))
+            return true;
 
         if (killLocks)
         {
-            ProcessUnlocker.UnlockPath(rootDirPath, killProcesses: true, log);
-            if (NativeMethods.RemoveDirectoryW(longRoot))
-                return;
+            ProcessUnlocker.UnlockPath(node.DisplayPath, killProcesses: true, log);
+            if (NativeMethods.RemoveDirectoryW(longDir))
+                return true;
         }
 
-        if (LowLevelNtDelete(longRoot, log))
-            return;
+        if (LowLevelNtDelete(longDir, log))
+            return true;
 
-        ScheduleDeleteOnReboot(longRoot);
+        if (IsMissing(longDir))
+            return true;
+
+        ScheduleDeleteOnReboot(longDir);
+        return false;
     }
 
-    private static void FastDeleteFile(
+    private static bool FastDeleteFile(
         string filePath,
+        string longPath,
+        uint knownAttributes,
         bool killLocks,
         SecureWipeTracker? wipe,
         Action<string>? log)
     {
-        string longPath = SecurityManager.ToLongPath(filePath);
+        SecurityManager.ClearAttributesIfNeeded(longPath, knownAttributes);
 
-        wipe?.Overwrite(filePath, log);
-        TryScrubFilenameBeforeDelete(ref filePath, ref longPath, wipe);
+        if (wipe != null)
+        {
+            wipe.Overwrite(filePath, log);
+            TryScrubFilenameBeforeDelete(ref filePath, ref longPath, wipe);
+        }
 
         // Fast Path 1: Direct native unlink (< 0.05ms)
         if (NativeMethods.DeleteFileW(longPath))
-            return;
+            return true;
 
         // Fast Path 2: Clear Read-Only/Hidden attributes and retry
         SecurityManager.ClearAttributes(longPath);
-        wipe?.Overwrite(filePath, log);
-        TryScrubFilenameBeforeDelete(ref filePath, ref longPath, wipe);
+        if (wipe != null)
+        {
+            wipe.Overwrite(filePath, log);
+            TryScrubFilenameBeforeDelete(ref filePath, ref longPath, wipe);
+        }
         if (NativeMethods.DeleteFileW(longPath))
-            return;
+            return true;
 
         // Fast Path 3: Low-Level NT POSIX Disposition
         if (LowLevelNtDelete(longPath, null))
-            return;
+            return true;
 
-        // Fast Path 4: rmx 적응형 마이크로 백오프 재시도 (안티바이러스 / 검색 인덱서 일시 점유 해제 대기)
+        // Fast Path 4: Short backoff retry for transient indexer handles
         for (int attempt = 0; attempt < 2; attempt++)
         {
             Thread.Sleep(attempt == 0 ? 5 : 15);
-            wipe?.Overwrite(filePath, log);
-            TryScrubFilenameBeforeDelete(ref filePath, ref longPath, wipe);
+            if (wipe != null)
+            {
+                wipe.Overwrite(filePath, log);
+                TryScrubFilenameBeforeDelete(ref filePath, ref longPath, wipe);
+            }
             if (NativeMethods.DeleteFileW(longPath) || LowLevelNtDelete(longPath, null))
-                return;
+                return true;
         }
 
-        // Stubborn file: escalate to full multi-tiered force delete
-        ForceDeleteSingleTarget(filePath, isDirectory: false, killLocks, wipe, log);
+        // Escalate stubborn file to multi-tiered force delete
+        return ForceDeleteSingleTarget(filePath, isDirectory: false, killLocks, wipe, log).Success;
     }
 
     /// <summary>
@@ -793,26 +1203,299 @@ public static class ForceDeleteEngine
     }
 
     /// <summary>
-    /// ArrayPool&lt;byte&gt; 가변 버퍼(64KB~1MB)를 재사용하여 GC(LOH) 압박 없이
-    /// 파일 본문과 NTFS 대체 데이터 스트림(ADS)을 0으로 덮어쓰고 크기를 절삭합니다.
-    /// 심볼릭 링크 및 OneDrive/iCloud 클라우드 스텁은 다운로드를 유발하지 않고 안전하게 건너뜁니다.
+    /// 단일 커널 핸들에서 내용 덮어쓰기, 크기 0 절삭, ADS 스트림 확인, 임시 이름 전환 및 POSIX 삭제를 연속 처리합니다.
+    /// 공유 충돌이나 권한 제한이 있으면 false를 반환하여 표준 단계별 복구 파이프라인으로 위임합니다.
+    /// </summary>
+    private static unsafe bool TrySingleHandleOverwriteAndUnlink(
+        FileEntryWork entry,
+        SecureWipeTracker wipe,
+        Action<string>? log,
+        bool batchNoSyncFlush,
+        out bool wroteNonEmptyData)
+    {
+        wroteNonEmptyData = false;
+        string longPath = entry.LongPath;
+        if (wipe.IsAlreadyTerminalLongKey(longPath))
+            return false;
+
+        SecurityManager.ClearAttributesIfNeeded(longPath, entry.Attributes);
+
+        // Omit FILE_FLAG_WRITE_THROUGH on the handle so SetLength(0), FileRenameInfoEx, and FileDispositionInfoEx
+        // do not trigger 3 extra synchronous $LogFile LSN barrier stalls; instead flush zeroed content once before truncation.
+        using var handle = new SafeFileHandle(NativeMethods.CreateFileW(
+            longPath,
+            NativeMethods.GENERIC_WRITE | NativeMethods.DELETE | NativeMethods.FILE_READ_ATTRIBUTES | NativeMethods.SYNCHRONIZE,
+            NativeMethods.FILE_SHARE_ALL,
+            IntPtr.Zero,
+            NativeMethods.OPEN_EXISTING,
+            NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT | NativeMethods.FILE_FLAG_OPEN_NO_RECALL |
+                NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN,
+            IntPtr.Zero), ownsHandle: true);
+
+        if (handle.IsInvalid)
+            return false;
+
+        if (!NativeMethods.GetFileInformationByHandleEx(
+                handle,
+                NativeMethods.FileAttributeTagInfo,
+                out NativeMethods.FILE_ATTRIBUTE_TAG_INFO info,
+                (uint)sizeof(NativeMethods.FILE_ATTRIBUTE_TAG_INFO)))
+        {
+            return false;
+        }
+
+        IntPtr rawHandle = handle.DangerousGetHandle();
+        if ((info.FileAttributes & NativeMethods.FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        {
+            log?.Invoke("[ReparsePoint] Skipped content overwrite; only the file link will be removed.");
+            wipe.SkipLinkLongKey(longPath);
+            return TryDisposeHandlePosix(rawHandle);
+        }
+
+        if ((info.FileAttributes & (NativeMethods.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | NativeMethods.FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0)
+        {
+            log?.Invoke("[CloudStub] Skipped content overwrite to avoid triggering cloud file download.");
+            wipe.SkipLinkLongKey(longPath);
+            return TryDisposeHandlePosix(rawHandle);
+        }
+
+        long length;
+        try
+        {
+            length = RandomAccess.GetLength(handle);
+            if (length > 0)
+            {
+                WriteZeroBytes(handle, length);
+                wroteNonEmptyData = true;
+                if (batchNoSyncFlush)
+                {
+                    // Flush system cache (CcFlushCache -> physical LBA / MFT record write) without per-file NVMe barrier;
+                    // a single hardware NVMe FLUSH barrier is issued once at the end of the tree batch.
+                    int flushStatus = NativeMethods.NtFlushBuffersFileEx(
+                        rawHandle,
+                        NativeMethods.FLUSH_FLAGS_NO_SYNC,
+                        IntPtr.Zero,
+                        0,
+                        out _);
+                    if (flushStatus != NativeMethods.STATUS_SUCCESS)
+                    {
+                        _ = NativeMethods.FlushFileBuffers(rawHandle);
+                    }
+                }
+                else
+                {
+                    _ = NativeMethods.FlushFileBuffers(rawHandle);
+                }
+            }
+            RandomAccess.SetLength(handle, 0);
+        }
+        catch
+        {
+            return false;
+        }
+
+        int scrubbedStreams = 0;
+        if (HasAlternateDataStreams(rawHandle))
+        {
+            scrubbedStreams = ScrubAlternateDataStreams(longPath, log);
+        }
+
+        if (scrubbedStreams > 0)
+            log?.Invoke($"[★ SDelete] Overwrote and truncated file contents ({length} bytes) + {scrubbedStreams} ADS stream(s).");
+        else
+            log?.Invoke($"[★ SDelete] Overwrote and truncated file contents ({length} bytes).");
+
+        var completed = new SecureWipeFileResult(SecureWipeFileStatus.Completed, "File contents were overwritten and truncated.");
+        string trackedKey = longPath;
+
+        int lastSep = longPath.LastIndexOf('\\');
+        if (lastSep > 3)
+        {
+            string randomLong = string.Concat(longPath.AsSpan(0, lastSep + 1), ".", NextFastToken());
+            if (TryRenameOpenHandle(rawHandle, randomLong))
+                trackedKey = randomLong;
+        }
+
+        wipe.RecordLongKey(trackedKey, completed);
+        if (TryDisposeHandlePosix(rawHandle))
+            return true;
+
+        handle.Dispose();
+        return NativeMethods.DeleteFileW(trackedKey) || LowLevelNtDelete(trackedKey, null);
+    }
+
+    private static unsafe bool TryRenameOpenHandle(IntPtr hFile, string longDestinationPath)
+    {
+        int fileNameOffset = (int)Marshal.OffsetOf<NativeMethods.FILE_RENAME_INFO_EX_HEADER>(
+            nameof(NativeMethods.FILE_RENAME_INFO_EX_HEADER.FirstChar));
+        int nameByteLength = longDestinationPath.Length * sizeof(char);
+        int totalSize = fileNameOffset + nameByteLength + sizeof(char);
+
+        if (totalSize <= 1024)
+        {
+            byte* stackBuf = stackalloc byte[totalSize];
+            new Span<byte>(stackBuf, totalSize).Clear();
+            return ExecuteRenameInfoEx(hFile, stackBuf, totalSize, fileNameOffset, longDestinationPath, nameByteLength);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(totalSize);
+        Array.Clear(rented, 0, totalSize);
+        try
+        {
+            fixed (byte* pBuf = rented)
+            {
+                return ExecuteRenameInfoEx(hFile, pBuf, totalSize, fileNameOffset, longDestinationPath, nameByteLength);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static unsafe bool ExecuteRenameInfoEx(
+        IntPtr hFile,
+        byte* pBuf,
+        int totalSize,
+        int fileNameOffset,
+        string longDestinationPath,
+        int nameByteLength)
+    {
+        NativeMethods.FILE_RENAME_INFO_EX_HEADER* header = (NativeMethods.FILE_RENAME_INFO_EX_HEADER*)pBuf;
+        header->Flags = NativeMethods.FILE_RENAME_FLAG_REPLACE_IF_EXISTS
+                      | NativeMethods.FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        header->RootDirectory = IntPtr.Zero;
+        header->FileNameLength = (uint)nameByteLength;
+
+        fixed (char* pDest = longDestinationPath)
+        {
+            Buffer.MemoryCopy(pDest, pBuf + fileNameOffset, nameByteLength, nameByteLength);
+        }
+
+        return NativeMethods.SetFileInformationByHandle(
+            hFile,
+            NativeMethods.FileRenameInfoEx,
+            (IntPtr)pBuf,
+            (uint)totalSize);
+    }
+
+    private static unsafe bool TryDisposeHandlePosix(IntPtr hFile)
+    {
+        var dispInfoEx = new NativeMethods.FILE_DISPOSITION_INFO_EX
+        {
+            Flags = NativeMethods.FILE_DISPOSITION_FLAG_DELETE
+                  | NativeMethods.FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+                  | NativeMethods.FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+        };
+
+        if (NativeMethods.SetFileInformationByHandle(
+                hFile,
+                NativeMethods.FileDispositionInfoEx,
+                ref dispInfoEx,
+                (uint)sizeof(NativeMethods.FILE_DISPOSITION_INFO_EX)))
+        {
+            return true;
+        }
+
+        var ioStatus = new NativeMethods.IO_STATUS_BLOCK();
+        var disp = new NativeMethods.FILE_DISPOSITION_INFORMATION { DeleteFile = 1 };
+        return NativeMethods.NtSetInformationFile(
+            hFile,
+            ref ioStatus,
+            ref disp,
+            (uint)sizeof(NativeMethods.FILE_DISPOSITION_INFORMATION),
+            NativeMethods.FileDispositionInformation) == NativeMethods.STATUS_SUCCESS;
+    }
+
+    private static void WriteZeroBytes(SafeFileHandle handle, long length)
+    {
+        int chunkMax = SelectWipeBufferSize(length);
+        long offset = 0;
+        while (offset < length)
+        {
+            int toWrite = (int)Math.Min(length - offset, chunkMax);
+            RandomAccess.Write(handle, SharedZeroBuffer.AsSpan(0, toWrite), offset);
+            offset += toWrite;
+        }
+    }
+
+    private static unsafe bool HasAlternateDataStreams(IntPtr hFile)
+    {
+        const int StackBufLen = 512;
+        byte* stackBuf = stackalloc byte[StackBufLen];
+        int status = NativeMethods.NtQueryInformationFile(
+            hFile,
+            out _,
+            stackBuf,
+            StackBufLen,
+            NativeMethods.FileStreamInformation);
+
+        if (status == NativeMethods.STATUS_BUFFER_OVERFLOW)
+            return true;
+        if (status != NativeMethods.STATUS_SUCCESS)
+            return false;
+
+        byte* entry = stackBuf;
+        while (true)
+        {
+            uint nextOffset = *(uint*)entry;
+            uint nameByteLen = *(uint*)(entry + 4);
+            if (nameByteLen > 0)
+            {
+                ReadOnlySpan<char> streamName = new((char*)(entry + NativeMethods.FileStreamInfoNameOffset), (int)(nameByteLen >> 1));
+                if (!streamName.Equals("::$DATA".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            if (nextOffset == 0)
+                break;
+            entry += nextOffset;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// 정적 공유 0 버퍼와 RandomAccess.Write(FILE_FLAG_WRITE_THROUGH)를 사용하여
+    /// 힙 버퍼 할당 없이 파일 본문과 NTFS 대체 데이터 스트림(ADS)을 0으로 덮어쓰고 크기를 절삭합니다.
+    /// 심볼릭 링크 및 클라우드 스텁은 원본 보호를 위해 건너뜁니다.
     /// </summary>
     public static SecureWipeFileResult SecureShredFile(string filePath, Action<string>? log = null)
     {
         try
         {
             string longPath = SecurityManager.ToLongPath(filePath);
-            SecurityManager.ClearAttributes(longPath);
+            const uint OpenFlags = NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT
+                                 | NativeMethods.FILE_FLAG_OPEN_NO_RECALL
+                                 | NativeMethods.FILE_FLAG_WRITE_THROUGH
+                                 | NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN;
 
-            // Inspect the opened object, not the path before opening it: a file link
-            // must never redirect a secure overwrite to an unselected target, and
-            // FILE_FLAG_OPEN_NO_RECALL prevents cloud stub hydration downloads.
-            using var handle = new SafeFileHandle(NativeMethods.CreateFileW(
-                longPath, NativeMethods.GENERIC_WRITE | NativeMethods.FILE_READ_ATTRIBUTES, NativeMethods.FILE_SHARE_ALL,
-                IntPtr.Zero, NativeMethods.OPEN_EXISTING,
-                NativeMethods.FILE_FLAG_OPEN_REPARSE_POINT | NativeMethods.FILE_FLAG_OPEN_NO_RECALL |
-                    NativeMethods.FILE_FLAG_WRITE_THROUGH | NativeMethods.FILE_FLAG_SEQUENTIAL_SCAN,
-                IntPtr.Zero), ownsHandle: true);
+            IntPtr raw = NativeMethods.CreateFileW(
+                longPath,
+                NativeMethods.GENERIC_WRITE | NativeMethods.FILE_READ_ATTRIBUTES,
+                NativeMethods.FILE_SHARE_ALL,
+                IntPtr.Zero,
+                NativeMethods.OPEN_EXISTING,
+                OpenFlags,
+                IntPtr.Zero);
+
+            if (raw == IntPtr.Zero || raw == NativeMethods.INVALID_HANDLE_VALUE)
+            {
+                int firstErr = Marshal.GetLastWin32Error();
+                if (firstErr == NativeMethods.ERROR_ACCESS_DENIED)
+                {
+                    SecurityManager.ClearAttributes(longPath);
+                    raw = NativeMethods.CreateFileW(
+                        longPath,
+                        NativeMethods.GENERIC_WRITE | NativeMethods.FILE_READ_ATTRIBUTES,
+                        NativeMethods.FILE_SHARE_ALL,
+                        IntPtr.Zero,
+                        NativeMethods.OPEN_EXISTING,
+                        OpenFlags,
+                        IntPtr.Zero);
+                }
+            }
+
+            using var handle = new SafeFileHandle(raw, ownsHandle: true);
             if (handle.IsInvalid)
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             if (!NativeMethods.GetFileInformationByHandleEx(handle,
@@ -832,40 +1515,17 @@ public static class ForceDeleteEngine
                     "Cloud placeholder was not hydrated or overwritten.");
             }
 
-            long length;
-            using (var fs = new FileStream(handle, FileAccess.Write, bufferSize: 4096))
+            long length = RandomAccess.GetLength(handle);
+            if (length > 0)
             {
-                length = fs.Length;
-                if (length > 0)
-                {
-                    int bufferSize = SelectWipeBufferSize(length);
-                    byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(bufferSize);
-                    int clearLen = (int)Math.Min(length, bufferSize);
-                    Array.Clear(rentedBuffer, 0, clearLen);
-
-                    try
-                    {
-                        long remaining = length;
-                        fs.Position = 0;
-                        while (remaining > 0)
-                        {
-                            int toWrite = (int)Math.Min(remaining, bufferSize);
-                            fs.Write(rentedBuffer, 0, toWrite);
-                            remaining -= toWrite;
-                        }
-                        fs.Flush(flushToDisk: true);
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(rentedBuffer);
-                    }
-                }
-
-                fs.SetLength(0);
+                WriteZeroBytes(handle, length);
             }
+            RandomAccess.SetLength(handle, 0);
 
-            // 숨겨진 NTFS 대체 데이터 스트림(ADS)도 함께 0으로 덮어쓰고 제거합니다.
-            int scrubbedStreams = ScrubAlternateDataStreams(longPath, log);
+            bool checkAds = HasAlternateDataStreams(handle.DangerousGetHandle());
+            handle.Dispose();
+
+            int scrubbedStreams = checkAds ? ScrubAlternateDataStreams(longPath, log) : 0;
             if (scrubbedStreams > 0)
             {
                 log?.Invoke($"[★ SDelete] Overwrote and truncated file contents ({length} bytes) + {scrubbedStreams} ADS stream(s).");
@@ -939,31 +1599,10 @@ public static class ForceDeleteEngine
 
                 if (!adsHandle.IsInvalid)
                 {
-                    using var fs = new FileStream(adsHandle, FileAccess.Write, bufferSize: 4096);
-                    long len = fs.Length;
+                    long len = RandomAccess.GetLength(adsHandle);
                     if (len > 0)
-                    {
-                        int bufSize = SelectWipeBufferSize(len);
-                        byte[] buf = ArrayPool<byte>.Shared.Rent(bufSize);
-                        Array.Clear(buf, 0, (int)Math.Min(len, bufSize));
-                        try
-                        {
-                            long remaining = len;
-                            fs.Position = 0;
-                            while (remaining > 0)
-                            {
-                                int toWrite = (int)Math.Min(remaining, bufSize);
-                                fs.Write(buf, 0, toWrite);
-                                remaining -= toWrite;
-                            }
-                            fs.Flush(flushToDisk: true);
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(buf);
-                        }
-                    }
-                    fs.SetLength(0);
+                        WriteZeroBytes(adsHandle, len);
+                    RandomAccess.SetLength(adsHandle, 0);
                 }
 
                 if (NativeMethods.DeleteFileW(adsPath))
@@ -979,15 +1618,14 @@ public static class ForceDeleteEngine
     }
 
     /// <summary>
-    /// 보안 덮어쓰기 완료 직후 언링크 전 무작위 파일명으로 Rename하여
-    /// MFT 레코드에 잔존하는 원본 파일명·크기 메타데이터 흔적을 제거합니다.
+    /// 덮어쓰기 완료 후 삭제 전 파일명을 임의 토큰으로 교체합니다.
     /// </summary>
     private static void TryScrubFilenameBeforeDelete(
         ref string filePath,
         ref string longPath,
         SecureWipeTracker? wipe)
     {
-        if (wipe == null || !wipe.WasOverwritten(filePath))
+        if (wipe == null || !wipe.WasOverwrittenLongKey(longPath))
             return;
 
         try
@@ -996,12 +1634,12 @@ public static class ForceDeleteEngine
             if (string.IsNullOrEmpty(parentDir))
                 return;
 
-            string randomPath = Path.Combine(parentDir, $".{Guid.NewGuid():N}");
+            string randomPath = Path.Combine(parentDir, $".{NextFastToken()}");
             string longRandom = SecurityManager.ToLongPath(randomPath);
 
             if (NativeMethods.MoveFileExW(longPath, longRandom, 0))
             {
-                wipe.Renamed(filePath, randomPath);
+                wipe.RenameFileLongKey(longPath, longRandom);
                 filePath = randomPath;
                 longPath = longRandom;
             }
